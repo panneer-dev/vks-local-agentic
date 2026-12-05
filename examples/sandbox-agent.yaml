@@ -11,7 +11,7 @@ spec:
   description: A Kubernetes assistant running inside a substrate gVisor actor
   declarative:
     runtime: go            # the Go runtime is the one substrate checkpoints/restores
-    modelConfig: local-llm # created by install.sh --llm ...; use default-model-config otherwise
+    modelConfig: agentgateway-model # created by install.sh; routes through Agent Gateway
     systemMessage: |
       You are a helpful Kubernetes assistant running inside an Agent Substrate
       sandbox. Use the Kubernetes tools to answer questions about the cluster.
