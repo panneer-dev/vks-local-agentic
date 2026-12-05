@@ -1,0 +1,32 @@
+# A declarative kagent agent that runs inside an Agent Substrate (gVisor) actor.
+# Shape follows kagent's "Deploy kagent with Agent Substrate" guide; check
+# `kubectl explain sandboxagent.spec` on your cluster if the CRD has moved on.
+apiVersion: kagent.dev/v1alpha2
+kind: SandboxAgent
+metadata:
+  name: hello-substrate
+  namespace: kagent
+spec:
+  type: Declarative
+  description: A Kubernetes assistant running inside a substrate gVisor actor
+  declarative:
+    runtime: go            # the Go runtime is the one substrate checkpoints/restores
+    modelConfig: local-llm # created by install.sh --llm ...; use default-model-config otherwise
+    systemMessage: |
+      You are a helpful Kubernetes assistant running inside an Agent Substrate
+      sandbox. Use the Kubernetes tools to answer questions about the cluster.
+      Keep answers concise.
+    tools:
+    - type: McpServer
+      mcpServer:
+        name: kagent-tool-server
+        kind: RemoteMCPServer
+        apiGroup: kagent.dev
+        toolNames:
+        - k8s_get_resources
+        - k8s_describe_resource
+        - k8s_get_pod_logs
+        - k8s_get_events
+  substrate:
+    workerPoolRef:
+      name: kagent-default

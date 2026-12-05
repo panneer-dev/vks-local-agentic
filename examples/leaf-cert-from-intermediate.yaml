@@ -1,0 +1,34 @@
+# Issue a leaf certificate from the intermediate CA made by `install.sh --pki cert-manager`.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: demo-service-tls
+  namespace: default
+spec:
+  secretName: demo-service-tls
+  dnsNames: [demo.default.svc, demo.default.svc.cluster.local]
+  duration: 720h
+  privateKey: {algorithm: ECDSA, size: 256}
+  issuerRef: {name: local-intermediate-ca, kind: ClusterIssuer, group: cert-manager.io}
+---
+# A second intermediate (e.g. one per team or per environment), signed by the root.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: team-a-intermediate-ca
+  namespace: cert-manager
+spec:
+  isCA: true
+  commonName: kagent-local Team A Intermediate CA
+  secretName: team-a-intermediate-ca
+  duration: 17520h
+  privateKey: {algorithm: ECDSA, size: 256}
+  usages: [cert sign, crl sign, digital signature]
+  issuerRef: {name: local-root-ca, kind: ClusterIssuer, group: cert-manager.io}
+---
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: team-a-intermediate-ca
+spec:
+  ca: {secretName: team-a-intermediate-ca}
