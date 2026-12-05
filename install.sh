@@ -23,6 +23,10 @@ set -Eeuo pipefail
 : "${TRUST_MANAGER_VERSION:=v0.26.0}"
 : "${OLLAMA_IMAGE:=ollama/ollama:latest}"
 : "${STEP_CA_CHART_VERSION:=}"               # empty = latest smallstep/step-certificates chart
+: "${SUBSTRATE_WORKER_IMAGE:=ghcr.io/kagent-dev/substrate/ateworker-gvisor:v1.0.0}" # checked for arm64 before install
+: "${PROBE_IMAGE:=curlimages/curl:latest}"
+: "${OTEL_COLLECTOR_IMAGE:=otel/opentelemetry-collector-contrib:latest}"
+: "${JAEGER_IMAGE:=jaegertracing/jaeger:latest}"   # Jaeger v2 (OTel-collector based), multi-arch
 
 # ----------------------------- defaults --------------------------------------
 CMD="install"
@@ -40,7 +44,12 @@ LLM="none"                 # none | host | cluster
 LLM_MODEL="qwen3:8b"
 LLM_HOST_IP=""
 LLM_PVC_SIZE="40Gi"
-AGENTGATEWAY=false
+AGENTGATEWAY=false         # forced on whenever kagent or a local LLM is installed: models are only reached through it
+MODEL=""                   # model name the gateway serves; defaults per provider
+EGRESS_LOCKDOWN="on"       # on | off: NetworkPolicies so kagent/Substrate pods can only reach models via the gateway
+TARGET_ARCH=""             # arm64 | amd64, detected from nodes / Docker VM / Mac
+MODEL_SET=false
+TRACING=false              # OTel Collector + Jaeger; kagent, sandbox runtimes and Agent Gateway export spans
 CERT_MANAGER=false
 TRUST_MANAGER=false
 PKI="none"                 # none | cert-manager | step-ca
@@ -52,7 +61,11 @@ STATE_DIR="${HOME}/.kagent-local"
 LLM_NS="ollama"
 AGW_NS="agentgateway-system"
 KAGENT_NS="kagent"
-LOCAL_LLM_KEY="ollama-local"   # Ollama ignores keys; OpenAI-compatible clients need a non-empty one
+TEL_NS="telemetry"
+OTEL_HTTP="http://otel-collector.telemetry.svc.cluster.local:4318"   # OTLP/HTTP: plain HTTP/1.1, which Substrate's egress gateway can match by Host
+GATEWAY_CLIENT_KEY="via-agentgateway" # placeholder kagent sends to the gateway; real provider keys live only in the gateway
+DEFAULT_OPENAI_MODEL="gpt-5.4-nano"
+DEFAULT_ANTHROPIC_MODEL="claude-sonnet-5-5"
 
 # ----------------------------- output helpers --------------------------------
 if [ -t 1 ]; then C_B=$'\033[1m'; C_G=$'\033[32m'; C_Y=$'\033[33m'; C_R=$'\033[31m'; C_0=$'\033[0m'
@@ -83,8 +96,13 @@ COMMANDS
   install          (default) preflight, then install everything selected by flags
   preflight        only check the current kubecontext and print what is missing
   kind-config      print the kind cluster config this script would use
-  push-image IMG   copy a local/remote image into the local registry
-                   (prints the localhost:5001/... name to use in pod specs)
+  push-image IMG   copy a local/remote image into the local registry, using the
+                   variant for the cluster's CPU (arm64 on Apple silicon)
+  check-images [IMG...]  check that images have a variant for the cluster's CPU
+                   (no args: everything this script uses + every image running in
+                   the kagent, Substrate, gateway, LLM and cert-manager namespaces)
+  verify           probe the model path from inside the cluster: through Agent
+                   Gateway must work, direct to Ollama / provider APIs must be blocked
   models           list suggested Ollama models for --llm-model
 
 CLUSTER
@@ -106,7 +124,10 @@ KAGENT
   --kagent-version V       kagent version (default: $KAGENT_VERSION)
   --provider P             auto|local|openai|anthropic. auto = local if --llm is set,
                            otherwise openai. openai/anthropic read OPENAI_API_KEY /
-                           ANTHROPIC_API_KEY from the environment.
+                           ANTHROPIC_API_KEY; the key is stored only in Agent Gateway's
+                           namespace, never in kagent's.
+  --model NAME             hosted model for openai/anthropic (defaults: gpt-5.4-nano,
+                           claude-sonnet-5-5). For local models use --llm-model.
   --kagent-values FILE     extra Helm values file passed to `kagent install`
 
 LOCAL LLM
@@ -119,8 +140,11 @@ LOCAL LLM
   --llm-pvc-size SIZE      model cache PVC for --llm cluster (default: 40Gi)
 
 GATEWAY / CERTS / PKI
-  --agentgateway           install Agent Gateway and route kagent's model traffic
-                           through it to the local LLM
+  Agent Gateway is always installed with kagent or --llm: every ModelConfig points at
+  it, and it is the only path from the cluster to a model.
+  --egress-lockdown on|off on (default): NetworkPolicies that stop kagent and Substrate
+                           pods from reaching Ollama or the internet directly (also
+                           blocks other internet egress from those namespaces)
   --cert-manager           install cert-manager
   --trust-manager          install trust-manager (implies --cert-manager)
   --pki MODE               none|cert-manager|step-ca
@@ -129,6 +153,12 @@ GATEWAY / CERTS / PKI
                                           ClusterTrustBundle + trust-manager Bundle
                            step-ca      = smallstep step-ca in the cluster (needs `step`)
 
+TRACING
+  --tracing                OpenTelemetry Collector + Jaeger in namespace telemetry. kagent
+                           agents (including Substrate sandbox runtimes) and Agent Gateway
+                           export spans, so one trace shows agent -> gateway -> LLM.
+                           UI: kubectl -n telemetry port-forward svc/jaeger 16686
+
 MISC
   -y, --yes                do not ask before installing host tools (brew) or Ollama
   --dry-run                print what would be done
@@ -136,9 +166,9 @@ MISC
 
 EXAMPLES
   # New kind cluster, kagent + Substrate, Ollama on the Mac via Agent Gateway
-  ./install.sh --create-cluster --llm host --llm-model qwen3:8b --agentgateway
+  ./install.sh --create-cluster --llm host --llm-model qwen3:8b
 
-  # Existing cluster from the current kubecontext, OpenAI, plus cert-manager PKI
+  # Existing cluster from the current kubecontext, OpenAI via Agent Gateway, plus cert-manager PKI
   export OPENAI_API_KEY=sk-...
   ./install.sh --pki cert-manager
 
@@ -170,7 +200,8 @@ EOF
 parse_args() {
   if [ $# -gt 0 ]; then
     case "$1" in
-      install|preflight|kind-config|models) CMD="$1"; shift;;
+      install|preflight|kind-config|models|verify) CMD="$1"; shift;;
+      check-images) CMD="check-images"; shift; CHECK_IMAGES="$*"; set --;;
       push-image) CMD="push-image"; shift; PUSH_IMAGE="${1:-}"; [ -n "$PUSH_IMAGE" ] || die "push-image needs an image"; shift;;
     esac
   fi
@@ -191,7 +222,10 @@ parse_args() {
       --llm-model) LLM_MODEL="$2"; shift;;
       --llm-host-ip) LLM_HOST_IP="$2"; shift;;
       --llm-pvc-size) LLM_PVC_SIZE="$2"; shift;;
-      --agentgateway) AGENTGATEWAY=true;;
+      --agentgateway) AGENTGATEWAY=true;;   # kept for compatibility; it is on by default now
+      --model) MODEL="$2"; MODEL_SET=true; shift;;
+      --egress-lockdown) EGRESS_LOCKDOWN="$2"; shift;;
+      --tracing) TRACING=true;;
       --cert-manager) CERT_MANAGER=true;;
       --trust-manager) TRUST_MANAGER=true; CERT_MANAGER=true;;
       --pki) PKI="$2"; shift;;
@@ -214,9 +248,16 @@ parse_args() {
   if [ "$PROVIDER" = "local" ] && [ "$LLM" = "none" ]; then
     die "--provider local needs --llm host|cluster"
   fi
-  if $AGENTGATEWAY && [ "$LLM" = "none" ]; then
-    warn "--agentgateway without --llm: Agent Gateway is installed, but no model route is created"
+  case "$EGRESS_LOCKDOWN" in on|off) ;; *) die "--egress-lockdown must be on|off";; esac
+  # Models are only reached through Agent Gateway.
+  if $INSTALL_KAGENT || [ "$LLM" != "none" ]; then AGENTGATEWAY=true; fi
+  if [ -z "$MODEL" ]; then
+    case "$PROVIDER" in
+      local) MODEL="$LLM_MODEL";; openai) MODEL="$DEFAULT_OPENAI_MODEL";; anthropic) MODEL="$DEFAULT_ANTHROPIC_MODEL";;
+    esac
   fi
+  [ "$PROVIDER" = "local" ] && MODEL="$LLM_MODEL"
+  return 0
 }
 
 # ----------------------------- small utils -----------------------------------
@@ -249,10 +290,121 @@ ensure_tool() { # ensure_tool <cmd> <brew formula>
   fi
 }
 
+# ----------------------------- CPU architecture ------------------------------
+# On Apple silicon the Docker VM, the kind nodes and therefore every image (including
+# Agent Substrate's gVisor worker and sandbox images) must be linux/arm64.
+ARCH_FAIL=0
+norm_arch() { case "$1" in aarch64|arm64|arm64/v8) echo arm64;; x86_64|amd64) echo amd64;; *) echo "$1";; esac; }
+
+detect_target_arch() {
+  [ -n "$TARGET_ARCH" ] && return 0
+  local a=""
+  if ! $CREATE_CLUSTER; then a=$(kubectl get nodes -o jsonpath='{.items[0].status.nodeInfo.architecture}' 2>/dev/null || true); fi
+  if [ -z "$a" ] && have docker; then a=$(docker info --format '{{.Architecture}}' 2>/dev/null || true); fi
+  [ -z "$a" ] && a=$(uname -m)
+  TARGET_ARCH=$(norm_arch "$a")
+}
+
+# Space-separated linux architectures an image provides ("?" if it can't be inspected).
+image_archs() {
+  local img="$1" raw="" a=""
+  if have docker; then
+    raw=$(docker buildx imagetools inspect --raw "$img" 2>/dev/null || docker manifest inspect "$img" 2>/dev/null || true)
+  fi
+  if [ -n "$raw" ] && printf '%s' "$raw" | grep -q '"manifests"'; then
+    printf '%s' "$raw" | tr -d ' \n' | grep -o '"architecture":"[^"]*"' | cut -d'"' -f4 \
+      | grep -v '^unknown$' | sort -u | tr '\n' ' '
+    return 0
+  fi
+  if [ -n "$raw" ]; then
+    a=$(docker buildx imagetools inspect --format '{{json .Image}}' "$img" 2>/dev/null | tr -d ' \n' \
+        | grep -o '"architecture":"[^"]*"' | head -1 | cut -d'"' -f4 || true)
+  fi
+  if [ -z "$a" ] && have docker; then a=$(docker image inspect -f '{{.Architecture}}' "$img" 2>/dev/null || true); fi
+  echo "${a:-?}"
+}
+
+check_image_arch() {
+  local img="$1" archs
+  archs=$(image_archs "$img")
+  case " $archs " in
+    *" ? "*|"  ") warn "${img}: could not inspect the manifest (private, not pushed yet, or no docker buildx)";;
+    *" ${TARGET_ARCH} "*) ok "${img}: ${TARGET_ARCH}${archs:+ (has: ${archs% })}";;
+    *) bad "${img}: no linux/${TARGET_ARCH} variant (has: ${archs% }). Rebuild with: docker buildx build --platform linux/${TARGET_ARCH},linux/amd64 ..."; ARCH_FAIL=1;;
+  esac
+}
+
+# Images this script itself pulls or deploys.
+script_images() {
+  $CREATE_CLUSTER && echo "$KIND_NODE_IMAGE"
+  $REGISTRY && echo "registry:3"
+  echo "$PROBE_IMAGE"
+  echo "alpine:3.22"
+  [ "$LLM" = "cluster" ] && echo "$OLLAMA_IMAGE"
+  $TRACING && { echo "$OTEL_COLLECTOR_IMAGE"; echo "$JAEGER_IMAGE"; }
+  $INSTALL_KAGENT && echo "$SUBSTRATE_WORKER_IMAGE"
+  return 0
+}
+
+# Images running (or configured) in the namespaces this script manages.
+cluster_images() {
+  local ns
+  for ns in "$KAGENT_NS" ate-system podcertificate-controller-system "$AGW_NS" "$LLM_NS" cert-manager step-ca "$TEL_NS"; do
+    kubectl get pods -n "$ns" -o jsonpath='{range .items[*]}{range .spec.initContainers[*]}{.image}{"\n"}{end}{range .spec.containers[*]}{.image}{"\n"}{end}{end}' 2>/dev/null || true
+  done
+  # WorkerPool worker / sandbox images (field names vary between Substrate releases).
+  kubectl get workerpools.ate.dev -A -o yaml 2>/dev/null | grep -Ei '^[[:space:]-]*[a-z]*image:[[:space:]]' | awk '{print $NF}' | tr -d '"' || true
+}
+
+check_images() {
+  detect_target_arch
+  log "Image architecture check (cluster CPU: ${TARGET_ARCH})"
+  local list img
+  if [ -n "${1:-}" ]; then list="$*"
+  else
+    list=$(script_images)
+    if kubectl version >/dev/null 2>&1; then list="${list}
+$(cluster_images)"; fi
+  fi
+  # shellcheck disable=SC2086
+  for img in $(printf '%s\n' $list | sed '/^$/d' | sort -u); do check_image_arch "$img"; done
+  # Containers that already died with the classic wrong-architecture error.
+  local ns pod
+  for ns in "$KAGENT_NS" ate-system "$AGW_NS" "$LLM_NS"; do
+    for pod in $(kubectl get pods -n "$ns" --no-headers 2>/dev/null | awk '$3!="Running" && $3!="Completed"{print $1}'); do
+      if kubectl logs -n "$ns" "$pod" --all-containers --previous --tail=20 2>/dev/null | grep -q 'exec format error'; then
+        bad "${ns}/${pod}: 'exec format error' (an amd64-only image on ${TARGET_ARCH} nodes)"; ARCH_FAIL=1
+      fi
+    done
+  done
+  # Substrate's sandbox assets are keyed by architecture.
+  if kubectl get sandboxconfigs -A >/dev/null 2>&1; then
+    if kubectl get sandboxconfigs -A -o yaml 2>/dev/null | grep -q "^[[:space:]]*${TARGET_ARCH}:"; then ok "Substrate SandboxConfig has ${TARGET_ARCH} assets"
+    else bad "Substrate SandboxConfig has no ${TARGET_ARCH} assets: sandboxes can't start on these nodes"; ARCH_FAIL=1; fi
+  fi
+  [ "$ARCH_FAIL" -eq 0 ] || warn "some images don't match ${TARGET_ARCH}; pods using them will fail on this cluster"
+  return 0
+}
+
+# Run a shell command in a short-lived curl pod that passes the "restricted" pod security level.
+probe() { # probe <namespace> <sh -c command>
+  local name="probe-$$-${RANDOM}"
+  kubectl run "$name" -n "$1" --rm -i --restart=Never --quiet --image="$PROBE_IMAGE" \
+    --overrides="{\"spec\":{\"securityContext\":{\"runAsNonRoot\":true,\"runAsUser\":100,\"seccompProfile\":{\"type\":\"RuntimeDefault\"}},\"containers\":[{\"name\":\"${name}\",\"securityContext\":{\"allowPrivilegeEscalation\":false,\"capabilities\":{\"drop\":[\"ALL\"]}}}]}}" \
+    --command -- sh -c "$2" 2>/dev/null | tr -d '\r' || true
+}
+
 # ----------------------------- prerequisites ---------------------------------
 check_host() {
   log "Checking host tools"
-  [ "$(uname -s)" = "Darwin" ] || warn "not macOS ($(uname -s)); continuing, the script is portable but tuned for macOS"
+  if [ "$(uname -s)" = "Darwin" ]; then
+    if [ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" = "1" ]; then
+      ok "Apple silicon Mac"
+      [ "$(uname -m)" = "x86_64" ] && warn "this shell runs under Rosetta (x86_64); prefer an arm64 shell and arm64 Homebrew (/opt/homebrew)"
+    fi
+  else
+    warn "not macOS ($(uname -s)); continuing, the script is portable but tuned for macOS"
+  fi
   ensure_tool kubectl kubectl
   ensure_tool helm helm
   ok "$(kubectl version --client 2>/dev/null | head -1)"
@@ -261,7 +413,13 @@ check_host() {
     have docker || die "docker CLI not found. Install Docker Desktop, OrbStack, or 'brew install colima docker' and 'colima start --cpu 6 --memory 16'"
     docker info >/dev/null 2>&1 || die "docker daemon not reachable (is Docker Desktop / OrbStack / Colima running?)"
     local mem_b cpus; mem_b=$(docker info --format '{{.MemTotal}}' 2>/dev/null || echo 0); cpus=$(docker info --format '{{.NCPU}}' 2>/dev/null || echo 0)
-    ok "container runtime: $(docker context show 2>/dev/null || echo default), ${cpus} CPU, $((mem_b/1024/1024/1024)) GiB"
+    local varch; varch=$(norm_arch "$(docker info --format '{{.Architecture}}' 2>/dev/null || echo unknown)")
+    ok "container runtime: $(docker context show 2>/dev/null || echo default), ${varch}, ${cpus} CPU, $((mem_b/1024/1024/1024)) GiB"
+    if [ "$(uname -s)" = "Darwin" ] && [ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" = "1" ] && [ "$varch" != "arm64" ]; then
+      bad "the Docker VM is ${varch} on an Apple silicon Mac (emulated). gVisor sandboxes need a native arm64 VM"
+      bad "Colima: colima delete && colima start --arch aarch64 --vm-type vz --cpu 6 --memory 16"
+      $FORCE || die "fix the Docker VM architecture or pass --force"
+    fi
     if [ "$mem_b" -lt $((12*1024*1024*1024)) ]; then
       warn "the Docker VM has under 12 GiB RAM. Substrate + kagent + Postgres want ~8 GiB; give the VM 12-16 GiB (more with --llm cluster)"
     fi
@@ -390,11 +548,28 @@ push_image() {
   # Drop a leading registry host (ghcr.io/..., localhost:5000/...) but keep docker hub org/name.
   first="${src%%/*}"
   case "$src" in */*) case "$first" in *.*|*:*|localhost) path="${src#*/}";; esac;; esac
-  local dst="localhost:${REGISTRY_PORT}/${path}"
-  docker image inspect "$src" >/dev/null 2>&1 || run docker pull "$src"
+  local dst="localhost:${REGISTRY_PORT}/${path}" have_arch archs
+  detect_target_arch
+  if docker image inspect "$src" >/dev/null 2>&1; then
+    have_arch=$(norm_arch "$(docker image inspect -f '{{.Architecture}}' "$src")")
+    if [ "$have_arch" != "$TARGET_ARCH" ]; then
+      archs=$(image_archs "$src")
+      case " $archs " in
+        *" ${TARGET_ARCH} "*) run docker pull --platform "linux/${TARGET_ARCH}" "$src";;
+        *) die "${src} is ${have_arch}-only locally; the cluster runs ${TARGET_ARCH}. Build it with: docker buildx build --platform linux/${TARGET_ARCH} -t ${dst} --push .";;
+      esac
+    fi
+  else
+    archs=$(image_archs "$src")
+    case " $archs " in
+      *" ${TARGET_ARCH} "*|*" ? "*) ;;
+      *) die "${src} has no linux/${TARGET_ARCH} variant (has: ${archs% })";;
+    esac
+    run docker pull --platform "linux/${TARGET_ARCH}" "$src"
+  fi
   run docker tag "$src" "$dst"
-  run docker push "$dst"
-  ok "pushed. Use image: ${dst}"
+  if ! run docker push --platform "linux/${TARGET_ARCH}" "$dst" 2>/dev/null; then run docker push "$dst"; fi
+  ok "pushed linux/${TARGET_ARCH}. Use image: ${dst}"
 }
 
 # ----------------------------- preflight -------------------------------------
@@ -623,11 +798,10 @@ EOF
 
 verify_llm() {
   $DRY_RUN && return 0
-  log "Checking the model endpoint from inside the cluster"
+  log "Checking Ollama from the Agent Gateway namespace"
   local out
-  out=$(kubectl run "llm-probe-$$" -n "$LLM_NS" --rm -i --restart=Never --quiet --image=curlimages/curl:latest -- \
-        curl -fsS -m 10 "http://${LLM_SVC_HOST}:${LLM_SVC_PORT}/v1/models" 2>/dev/null || true)
-  if printf '%s' "$out" | grep -q "\"${LLM_MODEL}\""; then ok "${LLM_MODEL} reachable at http://${LLM_SVC_HOST}:${LLM_SVC_PORT}/v1"
+  out=$(probe "$AGW_NS" "curl -fsS -m 10 http://${LLM_SVC_HOST}:${LLM_SVC_PORT}/v1/models")
+  if printf '%s' "$out" | grep -q "\"${LLM_MODEL}\""; then ok "${LLM_MODEL} reachable from ${AGW_NS}"
   else warn "could not confirm ${LLM_MODEL} at http://${LLM_SVC_HOST}:${LLM_SVC_PORT}/v1 (got: ${out:-nothing}). Check Ollama binds 0.0.0.0 and the macOS firewall"; fi
 }
 
@@ -658,28 +832,61 @@ spec:
       namespaces:
         from: All
 EOF
-  if [ "$LLM" != "none" ]; then
-    # One OpenAI-compatible AI backend for the chosen model; Ollama serves /v1/chat/completions.
-    kapply <<EOF
+  gateway_model_route
+  $DRY_RUN && return 0
+  if kubectl -n "$AGW_NS" wait gateway/agentgateway-proxy --for=condition=Programmed --timeout=3m >/dev/null 2>&1; then
+    ok "gateway agentgateway-proxy programmed"
+  else
+    warn "gateway not Programmed yet; check: kubectl -n ${AGW_NS} describe gateway agentgateway-proxy"
+  fi
+}
+
+# The one model route: /v1/* on agentgateway-proxy -> AgentgatewayBackend "models".
+# kagent always speaks OpenAI chat completions to the gateway; agentgateway forwards
+# to Ollama's OpenAI-compatible API or to OpenAI / Anthropic (translating for Anthropic).
+gateway_model_route() {
+  local provider_yaml auth_yaml="" key="" keyvar secret
+  case "$PROVIDER" in
+    local)
+      provider_yaml="      openai:
+        model: \"${MODEL}\"
+      host: ${LLM_SVC_HOST}
+      port: ${LLM_SVC_PORT}
+      path: /v1/chat/completions";;
+    openai|anthropic)
+      if [ "$PROVIDER" = "openai" ]; then keyvar=OPENAI_API_KEY; key="${OPENAI_API_KEY:-}"
+      else keyvar=ANTHROPIC_API_KEY; key="${ANTHROPIC_API_KEY:-}"; fi
+      secret="${PROVIDER}-secret"
+      [ -n "$key" ] || die "export ${keyvar} first (or use --llm host|cluster for a local model)"
+      if $DRY_RUN; then echo "  [dry-run] secret ${AGW_NS}/${secret} (Authorization: \$${keyvar})"
+      else
+        kubectl create secret generic "$secret" -n "$AGW_NS" --from-literal=Authorization="$key" \
+          --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+      fi
+      provider_yaml="      ${PROVIDER}:
+        model: \"${MODEL}\""
+      auth_yaml="  policies:
+    auth:
+      secretRef:
+        name: ${secret}";;
+  esac
+  kapply <<EOF
 apiVersion: agentgateway.dev/v1alpha1
 kind: AgentgatewayBackend
 metadata:
-  name: local-llm
+  name: models
   namespace: ${AGW_NS}
   labels: {app.kubernetes.io/part-of: kagent-local}
 spec:
   ai:
     provider:
-      openai:
-        model: "${LLM_MODEL}"
-      host: ${LLM_SVC_HOST}
-      port: ${LLM_SVC_PORT}
-      path: /v1/chat/completions
+${provider_yaml}
+${auth_yaml}
 ---
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
-  name: local-llm
+  name: models
   namespace: ${AGW_NS}
 spec:
   parentRefs:
@@ -689,18 +896,262 @@ spec:
   - matches:
     - path: {type: PathPrefix, value: /v1}
     backendRefs:
-    - name: local-llm
+    - name: models
       namespace: ${AGW_NS}
       group: agentgateway.dev
       kind: AgentgatewayBackend
 EOF
-    ok "route ${AGW_URL}/chat/completions -> ${LLM_MODEL} on ${LLM_SVC_HOST}"
+  ok "route ${AGW_URL}/chat/completions -> ${PROVIDER} model ${MODEL}"
+  if $TRACING; then gateway_tracing; fi
+}
+
+# ----------------------------- tracing ---------------------------------------
+# Jaeger v2 all-in-one (in-memory) behind an OpenTelemetry Collector. Chosen over
+# Tempo + Grafana because it is one small pod with its own UI, takes OTLP natively, is
+# multi-arch, and is what kagent's tracing docs use. Swap the collector exporter for
+# Tempo if you later want Grafana with metrics and logs too.
+install_tracing() {
+  log "Tracing: OpenTelemetry Collector + Jaeger (namespace ${TEL_NS})"
+  kubectl create namespace "$TEL_NS" --dry-run=client -o yaml | kapply >/dev/null
+  kapply <<EOF
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: jaeger
+  namespace: ${TEL_NS}
+  labels: {app: jaeger, app.kubernetes.io/part-of: kagent-local}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: jaeger}}
+  template:
+    metadata: {labels: {app: jaeger}}
+    spec:
+      containers:
+      - name: jaeger
+        image: ${JAEGER_IMAGE}
+        ports:
+        - {name: ui, containerPort: 16686}
+        - {name: otlp-grpc, containerPort: 4317}
+        - {name: otlp-http, containerPort: 4318}
+        resources:
+          requests: {cpu: 100m, memory: 256Mi}
+          limits: {memory: 1Gi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: jaeger
+  namespace: ${TEL_NS}
+spec:
+  selector: {app: jaeger}
+  ports:
+  - {name: ui, port: 16686, targetPort: ui}
+  - {name: otlp-grpc, port: 4317, targetPort: otlp-grpc}
+  - {name: otlp-http, port: 4318, targetPort: otlp-http}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: otel-collector
+  namespace: ${TEL_NS}
+data:
+  config.yaml: |
+    receivers:
+      otlp:
+        protocols:
+          grpc: {endpoint: 0.0.0.0:4317}
+          http: {endpoint: 0.0.0.0:4318}
+    processors:
+      batch: {}
+      memory_limiter: {check_interval: 1s, limit_percentage: 80, spike_limit_percentage: 20}
+    exporters:
+      otlp/jaeger:
+        endpoint: jaeger.${TEL_NS}.svc.cluster.local:4317
+        tls: {insecure: true}
+    extensions:
+      health_check: {endpoint: 0.0.0.0:13133}
+    service:
+      extensions: [health_check]
+      pipelines:
+        traces:
+          receivers: [otlp]
+          processors: [memory_limiter, batch]
+          exporters: [otlp/jaeger]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: otel-collector
+  namespace: ${TEL_NS}
+  labels: {app: otel-collector, app.kubernetes.io/part-of: kagent-local}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: otel-collector}}
+  template:
+    metadata: {labels: {app: otel-collector}}
+    spec:
+      containers:
+      - name: otel-collector
+        image: ${OTEL_COLLECTOR_IMAGE}
+        args: ["--config=/conf/config.yaml"]
+        ports:
+        - {name: otlp-grpc, containerPort: 4317}
+        - {name: otlp-http, containerPort: 4318}
+        readinessProbe:
+          httpGet: {path: /, port: 13133}
+        resources:
+          requests: {cpu: 100m, memory: 128Mi}
+          limits: {memory: 512Mi}
+        volumeMounts:
+        - {name: conf, mountPath: /conf}
+      volumes:
+      - name: conf
+        configMap: {name: otel-collector}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: otel-collector
+  namespace: ${TEL_NS}
+spec:
+  selector: {app: otel-collector}
+  ports:
+  - {name: otlp-grpc, port: 4317, targetPort: otlp-grpc}
+  - {name: otlp-http, port: 4318, targetPort: otlp-http}
+EOF
+  if ! $DRY_RUN; then
+    kubectl -n "$TEL_NS" rollout status deploy/jaeger --timeout=5m >/dev/null && ok "jaeger ready"
+    kubectl -n "$TEL_NS" rollout status deploy/otel-collector --timeout=5m >/dev/null && ok "otel-collector ready"
   fi
-  $DRY_RUN && return 0
-  if kubectl -n "$AGW_NS" wait gateway/agentgateway-proxy --for=condition=Programmed --timeout=3m >/dev/null 2>&1; then
-    ok "gateway agentgateway-proxy programmed"
-  else
-    warn "gateway not Programmed yet; check: kubectl -n ${AGW_NS} describe gateway agentgateway-proxy"
+}
+
+# Agent Gateway: trace every request on the proxy; it continues an incoming traceparent,
+# so its spans (including the gen_ai/LLM call) join the agent's trace.
+gateway_tracing() {
+  kapply <<EOF
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: tracing
+  namespace: ${AGW_NS}
+  labels: {app.kubernetes.io/part-of: kagent-local}
+spec:
+  targetRefs:
+  - group: gateway.networking.k8s.io
+    kind: Gateway
+    name: agentgateway-proxy
+  frontend:
+    tracing:
+      backendRef:
+        name: otel-collector
+        namespace: ${TEL_NS}
+        port: 4317
+      protocol: GRPC
+      randomSampling: "true"
+---
+apiVersion: gateway.networking.k8s.io/v1beta1
+kind: ReferenceGrant
+metadata:
+  name: agentgateway-tracing
+  namespace: ${TEL_NS}
+spec:
+  from:
+  - {group: agentgateway.dev, kind: AgentgatewayPolicy, namespace: ${AGW_NS}}
+  to:
+  - {group: "", kind: Service, name: otel-collector}
+EOF
+  ok "Agent Gateway exports spans to otel-collector.${TEL_NS}:4317"
+}
+
+# kagent Helm values for tracing (kagent >= 1.0 uses SDK-spec OTEL settings; they are
+# rendered as OTEL_* env vars into every agent runtime, Substrate sandboxes included).
+kagent_tracing_values() {
+  cat <<EOF
+otel:
+  exporter:
+    otlp:
+      endpoint: ${OTEL_HTTP}
+      protocol: http/protobuf
+  traces:
+    enabled: true
+EOF
+}
+
+# ----------------------------- egress lockdown -------------------------------
+# Which of the private ranges below holds this IPv4 address (empty if none)?
+private_range_of() {
+  local o
+  case "$1" in
+    10.*) echo 10.0.0.0/8;;
+    192.168.*) echo 192.168.0.0/16;;
+    172.*) o=$(echo "$1" | cut -d. -f2); if [ "$o" -ge 16 ] && [ "$o" -le 31 ]; then echo 172.16.0.0/12; fi;;
+    100.*) o=$(echo "$1" | cut -d. -f2); if [ "$o" -ge 64 ] && [ "$o" -le 127 ]; then echo 100.64.0.0/10; fi;;
+  esac
+}
+
+apply_egress_lockdown() {
+  [ "$EGRESS_LOCKDOWN" = "on" ] || { warn "egress lockdown off: pods could bypass Agent Gateway"; return 0; }
+  log "NetworkPolicies: models only through Agent Gateway"
+  local host_ip="" host_range="" ns apis="" a cidr blocks=""
+  [ "$LLM" = "host" ] && host_ip=$(kubectl -n "$LLM_NS" get endpointslice ollama-host -o jsonpath='{.endpoints[0].addresses[0]}' 2>/dev/null || true)
+  [ -z "$host_ip" ] && host_ip="$LLM_HOST_IP"
+  [ -n "$host_ip" ] && host_range=$(private_range_of "$host_ip")
+  # API server endpoints must stay reachable (they can be public IPs on cloud clusters).
+  for a in $(kubectl get endpointslices -n default -l kubernetes.io/service-name=kubernetes -o jsonpath='{.items[*].endpoints[*].addresses[*]}' 2>/dev/null); do
+    apis="${apis}    - ipBlock: {cidr: ${a}/32}
+"
+  done
+  # Private ranges cover pod, service and node networks (and LAN model servers);
+  # the Mac running Ollama is carved out so only the gateway can reach it.
+  for cidr in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10; do
+    if [ "$cidr" = "$host_range" ]; then blocks="${blocks}    - ipBlock: {cidr: ${cidr}, except: [${host_ip}/32]}
+"
+    else blocks="${blocks}    - ipBlock: {cidr: ${cidr}}
+"; fi
+  done
+
+  for ns in "$KAGENT_NS" ate-system; do
+    if ! $DRY_RUN && ! kubectl get ns "$ns" >/dev/null 2>&1; then continue; fi
+    kapply <<EOF
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: models-via-agentgateway-only
+  namespace: ${ns}
+  labels: {app.kubernetes.io/part-of: kagent-local}
+  annotations:
+    kagent-local/purpose: "No direct internet or host-Ollama egress; reach models through ${AGW_URL}"
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+  - to:
+    - namespaceSelector: {}      # any pod in the cluster (Agent Gateway, Postgres, Substrate, MCP servers)
+${blocks}${apis}
+EOF
+    ok "${ns}: egress limited to in-cluster/private addresses${host_ip:+, Mac ${host_ip} excluded}"
+  done
+
+  if [ "$LLM" != "none" ]; then
+    kapply <<EOF
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: only-agentgateway
+  namespace: ${LLM_NS}
+  labels: {app.kubernetes.io/part-of: kagent-local}
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+  ingress:
+  - from:
+    - namespaceSelector:
+        matchLabels: {kubernetes.io/metadata.name: ${AGW_NS}}
+EOF
+    ok "${LLM_NS}: Ollama accepts traffic only from ${AGW_NS}"
+  fi
+  if ! is_kind_context; then
+    warn "NetworkPolicies only take effect if the cluster's CNI enforces them (kind's kindnet does from kind v0.24)"
   fi
 }
 
@@ -856,24 +1307,26 @@ install_kagent() {
   ensure_kagent_cli
   log "kagent ${KAGENT_VERSION} + Agent Substrate (via 'kagent install')"
   mkdir -p "$STATE_DIR"
-  local cfg_flag="" provider_flag="" cfg="$STATE_DIR/kagent-config.yaml"
-  if [ -n "$KAGENT_VALUES" ]; then
+  local cfg_flag="" cfg="$STATE_DIR/kagent-config.yaml" files=""
+  if $TRACING; then
+    kagent_tracing_values > "$STATE_DIR/kagent-tracing-values.yaml"
+    files="\"$STATE_DIR/kagent-tracing-values.yaml\""
+  fi
+  if [ -n "$KAGENT_VALUES" ]; then   # last file wins, so the user's values go last
     [ -f "$KAGENT_VALUES" ] || die "--kagent-values file not found: $KAGENT_VALUES"
-    printf 'install:\n  kagent:\n    valuesFiles: ["%s/%s"]\n' \
-      "$(cd "$(dirname "$KAGENT_VALUES")" && pwd)" "$(basename "$KAGENT_VALUES")" > "$cfg"
+    files="${files:+$files, }\"$(cd "$(dirname "$KAGENT_VALUES")" && pwd)/$(basename "$KAGENT_VALUES")\""
+  fi
+  if [ -n "$files" ]; then
+    printf 'install:\n  kagent:\n    valuesFiles: [%s]\n' "$files" > "$cfg"
     cfg_flag="--config $cfg"
   fi
 
-  case "$PROVIDER" in
-    openai)    [ -n "${OPENAI_API_KEY:-}" ] || die "export OPENAI_API_KEY first (or use --llm ... for a local model)";;
-    anthropic) [ -n "${ANTHROPIC_API_KEY:-}" ] || die "export ANTHROPIC_API_KEY first"; provider_flag="--provider Anthropic";;
-    local)     # kagent's default provider is OpenAI-compatible; give it a placeholder key,
-               # then point default-model-config at the local endpoint below.
-               export OPENAI_API_KEY="${OPENAI_API_KEY:-$LOCAL_LLM_KEY}";;
-  esac
+  # kagent is installed with its OpenAI-compatible provider and a placeholder key; the
+  # real provider key (if any) only lives in Agent Gateway. default-model-config is then
+  # pointed at the gateway in configure_kagent_model.
   # shellcheck disable=SC2086
-  if $DRY_RUN; then echo "  [dry-run] kagent $cfg_flag install $provider_flag"
-  else kagent $cfg_flag install $provider_flag; fi
+  if $DRY_RUN; then echo "  [dry-run] OPENAI_API_KEY=<placeholder> kagent $cfg_flag install"
+  else OPENAI_API_KEY="$GATEWAY_CLIENT_KEY" kagent $cfg_flag install; fi
 
   if ! $DRY_RUN; then
     kubectl -n "$KAGENT_NS" rollout status deploy/kagent-controller --timeout=12m >/dev/null && ok "kagent-controller ready"
@@ -882,37 +1335,112 @@ install_kagent() {
 }
 
 configure_kagent_model() {
-  [ "$LLM" = "none" ] && return 0
-  local base
-  if $AGENTGATEWAY; then base="$AGW_URL"; else base="http://${LLM_SVC_HOST}:${LLM_SVC_PORT}/v1"; fi
-  log "kagent ModelConfig 'local-llm' -> ${base} (${LLM_MODEL})"
-  kubectl create secret generic local-llm-key -n "$KAGENT_NS" --from-literal=API_KEY="$LOCAL_LLM_KEY" \
+  log "kagent ModelConfigs -> Agent Gateway ${AGW_URL} (${PROVIDER}: ${MODEL})"
+  kubectl create secret generic agentgateway-client-key -n "$KAGENT_NS" --from-literal=API_KEY="$GATEWAY_CLIENT_KEY" \
     --dry-run=client -o yaml | kapply >/dev/null
   kapply <<EOF
 apiVersion: kagent.dev/v1alpha2
 kind: ModelConfig
 metadata:
-  name: local-llm
+  name: agentgateway-model
   namespace: ${KAGENT_NS}
   labels: {app.kubernetes.io/part-of: kagent-local}
 spec:
   provider: OpenAI
-  model: "${LLM_MODEL}"
-  apiKeySecret: local-llm-key
+  model: "${MODEL}"
+  apiKeySecret: agentgateway-client-key
   apiKeySecretKey: API_KEY
   openAI:
-    baseUrl: "${base}"
+    baseUrl: "${AGW_URL}"
 EOF
-  if [ "$PROVIDER" = "local" ]; then
-    # Point the built-in default at the local model too, so the bundled agents work.
-    # A later 'kagent install' / helm upgrade resets this; rerun the script to reapply.
-    if $DRY_RUN; then echo "  [dry-run] patch modelconfig/default-model-config -> ${base}"
-    elif kubectl -n "$KAGENT_NS" get modelconfig default-model-config >/dev/null 2>&1; then
-      kubectl -n "$KAGENT_NS" patch modelconfig default-model-config --type merge -p \
-        "{\"spec\":{\"provider\":\"OpenAI\",\"model\":\"${LLM_MODEL}\",\"apiKeySecret\":\"local-llm-key\",\"apiKeySecretKey\":\"API_KEY\",\"openAI\":{\"baseUrl\":\"${base}\"}}}" >/dev/null
-      ok "default-model-config now uses ${LLM_MODEL}"
-    fi
+  # Point the built-in default at the gateway too, so bundled and new agents never call a
+  # provider directly. A later 'kagent install' / helm upgrade resets it: rerun this script.
+  if $DRY_RUN; then echo "  [dry-run] patch modelconfig/default-model-config -> ${AGW_URL}"
+  elif kubectl -n "$KAGENT_NS" get modelconfig default-model-config >/dev/null 2>&1; then
+    kubectl -n "$KAGENT_NS" patch modelconfig default-model-config --type merge -p \
+      "{\"spec\":{\"provider\":\"OpenAI\",\"model\":\"${MODEL}\",\"apiKeySecret\":\"agentgateway-client-key\",\"apiKeySecretKey\":\"API_KEY\",\"openAI\":{\"baseUrl\":\"${AGW_URL}\"}}}" >/dev/null
+    ok "default-model-config -> Agent Gateway"
   fi
+  # Report (don't change) any other ModelConfig that bypasses the gateway.
+  if ! $DRY_RUN; then
+    kubectl get modelconfigs -A -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name}{" "}{.spec.provider}{" "}{.spec.openAI.baseUrl}{"\n"}{end}' 2>/dev/null \
+      | while read -r name prov url; do
+          case "$url" in "$AGW_URL"*) ;; *) warn "ModelConfig ${name} (${prov}) does not use Agent Gateway${url:+ (${url})}";; esac
+        done
+  fi
+}
+
+# ----------------------------- verify ----------------------------------------
+verify_model_path() {
+  log "Model path checks (Agent Gateway must work; direct paths must be blocked)"
+  local ns code body fails=0 host_ip
+  [ -n "$MODEL" ] || MODEL=$(kubectl -n "$KAGENT_NS" get modelconfig agentgateway-model -o jsonpath='{.spec.model}' 2>/dev/null || true)
+  body="{\\\"model\\\":\\\"${MODEL}\\\",\\\"max_tokens\\\":5,\\\"messages\\\":[{\\\"role\\\":\\\"user\\\",\\\"content\\\":\\\"Reply with OK\\\"}]}"
+  host_ip=$(kubectl -n "$LLM_NS" get endpointslice ollama-host -o jsonpath='{.endpoints[0].addresses[0]}' 2>/dev/null || true)
+  # ate-system is where Substrate's egress gateway sends sandbox traffic from; kagent is
+  # where non-sandboxed agents run.
+  for ns in ate-system "$KAGENT_NS"; do
+    kubectl get ns "$ns" >/dev/null 2>&1 || continue
+    code=$(probe "$ns" "curl -s -o /dev/null -w '%{http_code}' -m 120 -H 'Content-Type: application/json' -H 'Authorization: Bearer ${GATEWAY_CLIENT_KEY}' -d \"${body}\" ${AGW_URL}/chat/completions")
+    if [ "$code" = "200" ]; then ok "${ns} -> Agent Gateway -> ${MODEL}: HTTP 200"
+    else bad "${ns} -> Agent Gateway: HTTP ${code:-no answer}"; fails=1; fi
+
+    code=$(probe "$ns" "curl -s -o /dev/null -w '%{http_code}' -m 5 http://${LLM_SVC_HOST}:${LLM_SVC_PORT}/api/version")
+    if kubectl get ns "$LLM_NS" >/dev/null 2>&1; then
+      case "$code" in 000|"") ok "${ns} -> Ollama service directly: blocked";; *) bad "${ns} -> Ollama service directly: HTTP ${code} (should be blocked)"; fails=1;; esac
+    fi
+    if [ -n "$host_ip" ]; then
+      code=$(probe "$ns" "curl -s -o /dev/null -w '%{http_code}' -m 5 http://${host_ip}:${LLM_SVC_PORT}/api/version")
+      case "$code" in 000|"") ok "${ns} -> Mac ${host_ip}:${LLM_SVC_PORT} directly: blocked";; *) bad "${ns} -> Mac ${host_ip}:${LLM_SVC_PORT} directly: HTTP ${code} (should be blocked)"; fails=1;; esac
+    fi
+    code=$(probe "$ns" "curl -s -o /dev/null -w '%{http_code}' -m 5 https://api.openai.com/v1/models")
+    case "$code" in 000|"") ok "${ns} -> api.openai.com directly: blocked";; *) bad "${ns} -> api.openai.com directly: HTTP ${code} (should be blocked)"; fails=1;; esac
+  done
+
+  # Substrate's egress gateway is default-deny; kagent derives an allow rule from each
+  # ModelConfig endpoint. Look for recent denials of the gateway host.
+  local eg
+  eg=$(kubectl get pods -n ate-system --no-headers 2>/dev/null | awk '/atenet-egress/{print $1}' | head -1)
+  if [ -n "$eg" ]; then
+    if kubectl logs -n ate-system "$eg" --since=30m 2>/dev/null | grep -i 'den' | grep -q 'agentgateway-proxy'; then
+      bad "Substrate egress denied requests to agentgateway-proxy in the last 30m: sandboxed agents can't reach the model"
+      warn "check the agent's ModelConfig points at ${AGW_URL}, or grant it: kubectl ate create egress-policy ... (http rule for agentgateway-proxy.${AGW_NS}.svc.cluster.local:80)"
+      fails=1
+    else ok "no Substrate egress denials for agentgateway-proxy in the last 30m"; fi
+  fi
+  if kubectl get sandboxagents -A >/dev/null 2>&1; then
+    kubectl get sandboxagents -A 2>/dev/null | sed 's/^/  · /'
+  fi
+  if kubectl -n "$TEL_NS" get svc jaeger >/dev/null 2>&1; then verify_traces || fails=1; fi
+  [ "$fails" -eq 0 ] && ok "model traffic goes only through Agent Gateway"
+  return "$fails"
+}
+
+# Look in Jaeger for a trace that spans more than one service and includes Agent Gateway.
+verify_traces() {
+  local services gw traces n
+  services=$(probe "$TEL_NS" "curl -fsS -m 10 http://jaeger.${TEL_NS}.svc.cluster.local:16686/api/services")
+  ok "services reporting traces: $(printf '%s' "$services" | grep -o '"data":\[[^]]*\]' | sed 's/"data":\[//; s/\]//; s/"//g')"
+  gw=$(printf '%s' "$services" | grep -o '"[^"]*agentgateway[^"]*"' | head -1 | tr -d '"')
+  if [ -z "$gw" ]; then
+    warn "no Agent Gateway spans in Jaeger yet. Chat with an agent, then rerun ./install.sh verify"
+    return 0
+  fi
+  traces=$(probe "$TEL_NS" "curl -fsS -m 20 'http://jaeger.${TEL_NS}.svc.cluster.local:16686/api/traces?service=${gw}&limit=50&lookback=1h'")
+  # A joined trace has spans from the gateway and from at least one other service (the agent).
+  n=$(printf '%s' "$traces" | perl -0777 -ne 'my $n=0; for my $t (split /"traceID"/) { my %s = map { $_ => 1 } ($t =~ /"serviceName":"([^"]*)"/g); $n++ if keys(%s) > 1 } print $n')
+  if [ "${n:-0}" -gt 0 ]; then ok "${n} trace(s) span agent -> ${gw} (open Jaeger, service ${gw})"
+  else
+    warn "Agent Gateway traces exist but none include an agent span yet. If agents have run,"
+    warn "the runtime isn't sending traceparent, or a sandbox's OTLP export was denied by Substrate egress"
+  fi
+  # Substrate egress is default-deny: sandbox runtimes need the collector allowed.
+  local eg; eg=$(kubectl get pods -n ate-system --no-headers 2>/dev/null | awk '/atenet-egress/{print $1}' | head -1)
+  if [ -n "$eg" ] && kubectl logs -n ate-system "$eg" --since=30m 2>/dev/null | grep -i 'den' | grep -q 'otel-collector'; then
+    bad "Substrate egress denied sandbox spans to otel-collector.${TEL_NS}. Grant it with an http rule for otel-collector.${TEL_NS}.svc.cluster.local:4318"
+    return 1
+  fi
+  return 0
 }
 
 # ----------------------------- summary ---------------------------------------
@@ -923,7 +1451,9 @@ summary() {
   kagent UI:      kubectl -n ${KAGENT_NS} port-forward svc/kagent-ui 8082:8080   ->  http://localhost:8082
 EOF
   $REGISTRY && echo "  Registry:       docker push localhost:${REGISTRY_PORT}/<image>   (or: ./install.sh push-image <image>)"
-  [ "$LLM" != "none" ] && echo "  Model:          ${LLM_MODEL} via $($AGENTGATEWAY && echo "$AGW_URL" || echo "http://${LLM_SVC_HOST}:${LLM_SVC_PORT}/v1") (ModelConfig kagent/local-llm)"
+  $AGENTGATEWAY && echo "  Model:          ${PROVIDER} ${MODEL} via ${AGW_URL} (ModelConfigs kagent/agentgateway-model, kagent/default-model-config)"
+  $TRACING && echo "  Traces:         kubectl -n ${TEL_NS} port-forward svc/jaeger 16686   ->  http://localhost:16686"
+  [ "$EGRESS_LOCKDOWN" = "on" ] && $INSTALL_KAGENT && echo "  Egress:         kagent + ate-system pods can't reach models except through Agent Gateway (./install.sh verify)"
   [ "$PKI" = "cert-manager" ] && echo "  PKI:            ClusterIssuer local-intermediate-ca (leafs), local-root-ca (new intermediates)"
   [ "$PKI" = "step-ca" ] && echo "  PKI:            step-ca in namespace step-ca"
   $INSTALL_KAGENT || return 0
@@ -942,6 +1472,9 @@ main() {
     models) models; return;;
     kind-config) kind_config; return;;
     push-image) REGISTRY=true; check_host; push_image "$PUSH_IMAGE"; return;;
+    check-images) # shellcheck disable=SC2086
+                  check_images $CHECK_IMAGES; [ "$ARCH_FAIL" -eq 0 ] || exit 1; return;;
+    verify) $MODEL_SET || MODEL=""; check_images; verify_model_path || exit 1; [ "$ARCH_FAIL" -eq 0 ] || exit 1; return;;
   esac
 
   check_host
@@ -958,13 +1491,20 @@ main() {
     else warn "docker not available; skipping local registry"; fi
   fi
   preflight
+  check_images
 
   $CERT_MANAGER && install_cert_manager
   case "$PKI" in cert-manager) install_pki_cert_manager;; step-ca) install_pki_step_ca;; esac
+  if $TRACING; then install_tracing; fi
   case "$LLM" in host) install_llm_host; verify_llm;; cluster) install_llm_cluster; verify_llm;; esac
   $AGENTGATEWAY && install_agentgateway
   if $INSTALL_KAGENT; then install_kagent; fi
   if $INSTALL_KAGENT || kubectl get crd modelconfigs.kagent.dev >/dev/null 2>&1; then configure_kagent_model; fi
+  apply_egress_lockdown
+  if $INSTALL_KAGENT && ! $DRY_RUN; then
+    ARCH_FAIL=0; check_images
+    verify_model_path || warn "model path checks failed (see above); rerun with: ./install.sh verify"
+  fi
   summary
 }
 

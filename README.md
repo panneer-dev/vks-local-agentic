@@ -1,8 +1,9 @@
 # vks-local-agentic
 
 One script, [`install.sh`](install.sh), that sets up **kagent with Agent Substrate** on a
-local container-based Kubernetes cluster on macOS, plus optional Agent Gateway, a local
-LLM (Ollama), cert-manager/trust-manager and a local PKI with intermediate CAs.
+local container-based Kubernetes cluster on an Apple silicon Mac, with **Agent Gateway as
+the only path from agents to models**, plus optional local LLM (Ollama), end-to-end
+tracing, cert-manager/trust-manager and a local PKI with intermediate CAs.
 
 It installs into **the cluster your current kubecontext points at** by default, and checks
 that cluster first. Pass `--create-cluster` to have it build a kind cluster for you.
@@ -10,15 +11,18 @@ that cluster first. Pass `--create-cluster` to have it build a kind cluster for 
 ## Quick start
 
 ```bash
-# New kind cluster, kagent + Substrate, Ollama on the Mac (Metal GPU), routed through Agent Gateway
-./install.sh --create-cluster --llm host --llm-model qwen3:8b --agentgateway
+# New kind cluster, kagent + Substrate, Ollama on the Mac (Metal GPU), tracing on
+./install.sh --create-cluster --llm host --llm-model qwen3:8b --tracing
 
-# Existing cluster from the current kubecontext, hosted model, with a local PKI
+# Existing cluster from the current kubecontext, OpenAI through Agent Gateway, local PKI
 export OPENAI_API_KEY=sk-...
 ./install.sh --pki cert-manager
 
 # Just check whether the current cluster can run Agent Substrate
 ./install.sh preflight
+
+# After install: arm64 image check + model path (gateway works, direct paths blocked) + traces
+./install.sh verify
 ```
 
 Then open the UI and try a sandboxed agent:
@@ -52,13 +56,17 @@ kubectl -n kagent wait sandboxagent/hello-substrate --for=condition=Ready --time
 | Local LLM | `--llm none\|host\|cluster` | `host`: Ollama on the Mac. `cluster`: Ollama Deployment + PVC in namespace `ollama`. |
 | | `--llm-model TAG` | Any Ollama tag (default `qwen3:8b`). `./install.sh models` lists suggestions by RAM size. |
 | | `--llm-host-ip IP` | Override how the cluster reaches the Mac (auto-detected). |
-| Gateway | `--agentgateway` | Gateway API CRDs, agentgateway, a `Gateway`, and an `AgentgatewayBackend` + `HTTPRoute` to the chosen model. |
+| Gateway | *(always)* | Installed with kagent or `--llm`: Gateway API CRDs, agentgateway, a `Gateway`, and one `AgentgatewayBackend` + `HTTPRoute` (`/v1`) to the chosen model. |
+| | `--model NAME` | Hosted model for `openai`/`anthropic` (defaults `gpt-5.4-nano`, `claude-sonnet-5-5`). |
+| | `--egress-lockdown on\|off` | `on` (default): NetworkPolicies so kagent and Substrate pods can't reach Ollama or the internet directly. |
+| Tracing | `--tracing` | OTel Collector + Jaeger; kagent runtimes (sandboxes included) and Agent Gateway export spans. |
 | Certs | `--cert-manager`, `--trust-manager` | Install cert-manager (and trust-manager). |
 | PKI | `--pki cert-manager\|step-ca` | Local PKI with intermediate CAs (see below). |
 | Misc | `--dry-run`, `-y` | Print instead of applying; don't prompt. |
 
-Other commands: `preflight`, `kind-config` (print the kind config), `models`,
-`push-image IMG` (copy an image into the local registry).
+Other commands: `preflight`, `verify`, `check-images [IMG...]`, `kind-config` (print the
+kind config), `models`, `push-image IMG` (copy the arm64 variant of an image into the local
+registry).
 
 Versions are pinned at the top of the script and can be overridden with env vars
 (`KAGENT_VERSION`, `KIND_NODE_IMAGE`, `AGW_VERSION`, `GWAPI_VERSION`,
@@ -104,6 +112,24 @@ with containerd `hosts.toml` files and advertised through the standard
 `localhost:5001/<name>` in specs. For a non-kind cluster the script starts the registry but
 leaves node wiring to you.
 
+**Apple silicon (arm64).** Sandboxed agents run as gVisor actors on the kind nodes, which
+are arm64 containers inside the Docker VM, so every image must have a `linux/arm64` variant.
+The script:
+
+- checks the Mac is Apple silicon, warns if the shell runs under Rosetta, and stops if the
+  Docker VM itself is x86_64 (for Colima: `colima start --arch aarch64 --vm-type vz`);
+- takes the target CPU from the nodes (or the Docker VM) and, before installing, checks every
+  image it deploys: the kind node, registry, probe images, in-cluster Ollama, OTel/Jaeger and
+  Substrate's `ateworker-gvisor` worker;
+- after installing, checks every image running in the kagent, Substrate, gateway, LLM,
+  cert-manager and telemetry namespaces plus the WorkerPool images, looks for containers that
+  died with `exec format error`, and checks Substrate's SandboxConfig has `arm64` assets;
+- `push-image` pulls the `linux/arm64` variant and refuses amd64-only images. Build your own
+  sandbox images multi-arch:
+  `docker buildx build --platform linux/arm64,linux/amd64 -t localhost:5001/my-agent:dev --push .`
+
+Run `./install.sh check-images` any time, or `./install.sh check-images my/image:tag`.
+
 **kagent + Substrate through `kagent install`.** The kagent 1.0 Helm path needs the
 `kubectl-ate` plugin, CA/JWT pools and an external Postgres. The CLI installs the CRDs,
 Agent Substrate, the PodCertificate controller, a dev Postgres and kagent in one step,
@@ -116,14 +142,53 @@ address from inside a node (`host.docker.internal`, Colima's `host.lima.internal
 creates a selector-less `ollama/ollama` Service + EndpointSlice pointing at it. Either mode
 ends with the same in-cluster name: `http://ollama.ollama.svc.cluster.local:11434`.
 
-**Model routing.** With `--agentgateway`, kagent talks to
-`http://agentgateway-proxy.agentgateway-system.svc.cluster.local/v1` and agentgateway
-forwards to Ollama's OpenAI-compatible endpoint with the chosen model. Without it, kagent
-talks to Ollama directly. Either way the script creates `ModelConfig kagent/local-llm`
-(provider `OpenAI` with a `baseUrl`) and, with `--provider local`, repoints
-`default-model-config` so the bundled agents use the local model too. A later
-`kagent install` or Helm upgrade resets `default-model-config`; rerun the script to reapply.
-To switch models, rerun with a different `--llm-model`.
+**Models only through Agent Gateway.** Agents never talk to a model directly:
+
+- kagent is installed with a placeholder key. `ModelConfig kagent/agentgateway-model` and the
+  built-in `default-model-config` point at
+  `http://agentgateway-proxy.agentgateway-system.svc.cluster.local/v1`. Any other ModelConfig
+  that doesn't use the gateway is reported.
+- Agent Gateway has one backend, `models`, for the chosen provider: Ollama's
+  OpenAI-compatible API (`--llm host|cluster`), OpenAI, or Anthropic (agentgateway translates
+  OpenAI-format requests). Hosted API keys are stored only as Secrets in
+  `agentgateway-system`, never in the `kagent` namespace.
+- For sandboxed agents, Substrate's egress gateway is default-deny, and kagent derives an allow
+  rule from each ModelConfig endpoint. Because every ModelConfig names the gateway, that is
+  the only model destination a sandbox is allowed.
+- NetworkPolicies (`--egress-lockdown on`, the default): pods in `kagent` and `ate-system`
+  may only reach in-cluster and private addresses (plus the API server), with the Mac running
+  Ollama carved out, so the public provider APIs and the host Ollama are unreachable except
+  through the gateway. The `ollama` namespace only accepts traffic from `agentgateway-system`.
+  kind's kindnet enforces NetworkPolicy (kind v0.24+); on other clusters it depends on the CNI.
+  This also blocks other internet egress from those namespaces (for example a web-fetch tool);
+  use `--egress-lockdown off` if you need that.
+- `./install.sh verify` proves it from inside the cluster: a chat completion through the
+  gateway from `ate-system` and `kagent` must return 200, while direct calls to the Ollama
+  service, to the Mac's Ollama port and to `api.openai.com` must be blocked. It also checks
+  Substrate's egress logs for denied requests to the gateway.
+
+A later `kagent install` or Helm upgrade resets `default-model-config`; rerun the script to
+reapply. To switch models, rerun with a different `--llm-model` or `--model`.
+
+**Tracing (`--tracing`).** An OpenTelemetry Collector and Jaeger v2 (all-in-one, in-memory)
+in namespace `telemetry`. Jaeger rather than Tempo + Grafana because it's one small
+multi-arch pod with its own UI, it takes OTLP natively, and it's what kagent's tracing docs
+use. If you later want metrics and logs in Grafana, point the collector's exporter at Tempo.
+
+- kagent: `otel.exporter.otlp.endpoint=http://otel-collector.telemetry.svc.cluster.local:4318`,
+  `otel.exporter.otlp.protocol=http/protobuf`, `otel.traces.enabled=true`. kagent renders
+  these as `OTEL_*` variables into every agent runtime, Substrate sandboxes included, with
+  `tracecontext` propagation. OTLP/HTTP is used because Substrate's egress gateway matches
+  plain HTTP by Host.
+- Agent Gateway: an `AgentgatewayPolicy` on the `agentgateway-proxy` Gateway sends spans to
+  the collector. The gateway continues an incoming `traceparent`, so its request and LLM
+  (gen_ai) spans, with model and token counts, join the agent's trace.
+- View traces: `kubectl -n telemetry port-forward svc/jaeger 16686`, open
+  http://localhost:16686, pick the agentgateway service, and open a trace: it shows
+  agent run -> LLM call -> gateway -> backend. `./install.sh verify` checks that at least one
+  trace spans both an agent and the gateway.
+- The Agent Substrate control plane (ate-api, atelet, atenet) has no documented OTel
+  settings yet, so its internals don't appear as spans; the sandboxed agent's own spans do.
 
 ## Local PKI with intermediate CAs
 
@@ -156,11 +221,9 @@ Substrate's pools isn't covered by the public kagent docs yet.
 
 ## Known caveats
 
-- Agent Substrate actors run under gVisor. Earlier Substrate releases needed a proxy sidecar
-  for actors to reach ClusterIP services such as a model endpoint. If a sandboxed agent can't
-  reach `local-llm`, check `kubectl -n ate-system logs` and the Substrate egress settings.
-- The `ateworker-gvisor` images must exist for your Mac's architecture (arm64 on Apple
-  silicon); if a worker pod fails with `exec format error`, that's the cause.
+- If `verify` reports Substrate egress denials for `agentgateway-proxy` or `otel-collector`,
+  grant them with an `http` egress rule (`kubectl ate create egress-policy ...`); the public
+  docs don't say whether kagent derives a rule for the telemetry endpoint.
 - `--llm host` exposes Ollama on all interfaces so the cluster VM can reach it. Keep the
   macOS firewall on, or pass `--llm-host-ip` and bind Ollama to that address only.
 - `kagent install` is not an in-place upgrade from kagent 0.10.x.
@@ -169,6 +232,10 @@ Substrate's pools isn't covered by the public kagent docs yet.
 
 - kagent install (1.0.x): https://kagent.dev/docs/kagent/latest/setup/installation/
 - kagent with Agent Substrate: https://kagent.dev/blog/deploy-kagent-with-agent-substrate
+- Substrate networking and egress: https://kagent.dev/docs/kagent/latest/about/substrate-runtime/networking-and-egress/
+- kagent OTEL settings: https://github.com/kagent-dev/kagent/pull/2909
+- agentgateway tracing: https://agentgateway.dev/docs/kubernetes/latest/documentation/observability/traces/setup/
+- agentgateway OpenAI / Anthropic providers: https://agentgateway.dev/docs/kubernetes/latest/llm/providers/openai/
 - kagent BYO agentgateway: https://kagent.dev/docs/kagent/supported-providers/byo-agentgateway/
 - agentgateway install and Ollama provider: https://agentgateway.dev/docs/kubernetes/latest/documentation/quickstart/install/ ,
   https://agentgateway.dev/docs/kubernetes/main/llm/providers/ollama/
