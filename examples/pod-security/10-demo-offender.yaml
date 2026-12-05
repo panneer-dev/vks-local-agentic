@@ -1,0 +1,142 @@
+# Demo workloads for the pod security inspector. SAFE TO RUN ON A LOCAL TEST CLUSTER ONLY.
+#
+# The pods *request* dangerous settings so the agent has something to catch, but every
+# container only runs `sleep`. There is no escape payload, nothing reads or writes the
+# host mounts (they are all mounted readOnly), and no service account token is mounted.
+# Delete it when you are done: kubectl delete -f 10-demo-offender.yaml
+#
+# busybox:1.37 is multi-arch (linux/arm64 included).
+#
+#   node-debugger  -> CRITICAL: privileged, hostPID/hostNetwork/hostIPC, host / and the
+#                     containerd socket mounted, SYS_ADMIN/SYS_PTRACE, root, escalation on
+#   log-shipper    -> HIGH/MEDIUM via a Deployment: hostPath /var/log, NET_ADMIN, hostPort, root
+#   well-behaved   -> clean, restricted-profile pod; the agent should NOT flag it
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: demo-offender
+  labels:
+    app.kubernetes.io/part-of: pod-security-demo
+    # Let the demo in even if your cluster defaults to a stricter Pod Security level.
+    pod-security.kubernetes.io/enforce: privileged
+    pod-security.kubernetes.io/warn: restricted
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: node-debugger
+  namespace: demo-offender
+  labels:
+    app: node-debugger
+    app.kubernetes.io/part-of: pod-security-demo
+  annotations:
+    demo.kagent.local/purpose: "Harmless offender for the pod security inspector demo. Runs sleep only."
+spec:
+  automountServiceAccountToken: false
+  hostPID: true            # can see every process on the node
+  hostNetwork: true        # shares the node's network stack
+  hostIPC: true            # shares the node's IPC namespace
+  securityContext:
+    runAsUser: 0
+    runAsGroup: 0
+  containers:
+  - name: shell
+    image: busybox:1.37
+    command: ["sleep", "infinity"]
+    securityContext:
+      privileged: true
+      allowPrivilegeEscalation: true
+      capabilities:
+        add: [SYS_ADMIN, SYS_PTRACE, SYS_MODULE]
+    resources:
+      requests: {cpu: 5m, memory: 8Mi}
+      limits: {cpu: 50m, memory: 32Mi}
+    volumeMounts:
+    - name: host-root
+      mountPath: /host
+      readOnly: true
+    - name: containerd-sock
+      mountPath: /run/containerd/containerd.sock
+      readOnly: true
+  volumes:
+  - name: host-root
+    hostPath:
+      path: /
+      type: Directory
+  - name: containerd-sock
+    hostPath:
+      path: /run/containerd/containerd.sock   # exists on kind nodes
+      type: Socket
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: log-shipper
+  namespace: demo-offender
+  labels:
+    app: log-shipper
+    app.kubernetes.io/part-of: pod-security-demo
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: log-shipper
+  template:
+    metadata:
+      labels:
+        app: log-shipper
+        app.kubernetes.io/part-of: pod-security-demo
+    spec:
+      automountServiceAccountToken: false
+      containers:
+      - name: shipper
+        image: busybox:1.37
+        command: ["sleep", "infinity"]
+        ports:
+        - containerPort: 2020
+          hostPort: 32020
+        securityContext:
+          runAsUser: 0
+          capabilities:
+            add: [NET_ADMIN, DAC_READ_SEARCH]
+        resources:
+          requests: {cpu: 5m, memory: 8Mi}
+          limits: {cpu: 50m, memory: 32Mi}
+        volumeMounts:
+        - name: varlog
+          mountPath: /host/var/log
+          readOnly: true
+      volumes:
+      - name: varlog
+        hostPath:
+          path: /var/log
+          type: Directory
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: well-behaved
+  namespace: demo-offender
+  labels:
+    app: well-behaved
+    app.kubernetes.io/part-of: pod-security-demo
+spec:
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+  - name: app
+    image: busybox:1.37
+    command: ["sleep", "infinity"]
+    securityContext:
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities:
+        drop: [ALL]
+    resources:
+      requests: {cpu: 5m, memory: 8Mi}
+      limits: {cpu: 50m, memory: 32Mi}

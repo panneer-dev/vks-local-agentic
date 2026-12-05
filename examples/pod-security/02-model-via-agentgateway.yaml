@@ -1,0 +1,27 @@
+# The inspector's model goes through Agent Gateway and nowhere else.
+#
+# This ModelConfig is separate from install.sh's `local-llm` on purpose: `local-llm`
+# points straight at Ollama when install.sh runs without --agentgateway, while this one
+# is pinned to the gateway. If the gateway is missing, the agent fails closed.
+#
+# `model` must be a model that the gateway route serves. install.sh routes
+# /v1 on agentgateway-proxy to the --llm-model you chose (default qwen3:8b).
+# deploy.sh replaces the value below with the model in ModelConfig kagent/local-llm,
+# or with $MODEL if you set it.
+#
+# The key is the one install.sh created (kagent/local-llm-key). Ollama ignores it; if you
+# turn on agentgateway API-key auth, put the gateway key in that Secret.
+apiVersion: kagent.dev/v1alpha2
+kind: ModelConfig
+metadata:
+  name: pod-security-agentgateway
+  namespace: kagent
+  labels:
+    app.kubernetes.io/part-of: pod-security-inspector
+spec:
+  provider: OpenAI
+  model: qwen3:8b
+  apiKeySecret: local-llm-key
+  apiKeySecretKey: API_KEY
+  openAI:
+    baseUrl: http://agentgateway-proxy.agentgateway-system.svc.cluster.local/v1

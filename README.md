@@ -29,6 +29,13 @@ kubectl apply -f examples/sandbox-agent.yaml
 kubectl -n kagent wait sandboxagent/hello-substrate --for=condition=Ready --timeout=5m
 ```
 
+## Example: pod security inspector
+
+[`examples/pod-security/`](examples/pod-security/) deploys a read-only SandboxAgent that
+finds pods trying to gain elevated host access (privileged, host namespaces, hostPath,
+runtime sockets, dangerous capabilities, root), plus a harmless offender for it to catch.
+Its model traffic goes only through Agent Gateway.
+
 ## What it needs on the Mac
 
 - A container runtime: Docker Desktop, OrbStack or Colima (`colima start --cpu 6 --memory 16`).
