@@ -65,7 +65,7 @@ spec:
       type: Directory
   - name: containerd-sock
     hostPath:
-      path: /run/containerd/containerd.sock   # exists on kind nodes
+      path: /run/containerd/containerd.sock   # exists on kindest/node images (Apple container and kind clusters)
       type: Socket
 ---
 apiVersion: apps/v1

@@ -40,9 +40,10 @@ under "Expected infrastructure" instead of counting it as an offender.
   tools server does the API calls.
 - **Models only through Agent Gateway.** The agent uses its own ModelConfig,
   `pod-security-agentgateway`, pinned to
-  `http://agentgateway-proxy.agentgateway-system.svc.cluster.local/v1`. It does not reuse
-  `local-llm`, which points straight at Ollama when `install.sh` runs without
-  `--agentgateway`. `deploy.sh` refuses to deploy if the gateway is missing.
+  `http://agentgateway-proxy.agentgateway-system.svc.cluster.local/v1`. It does not depend on
+  `default-model-config`, which a later `kagent install` resets. With `install.sh`'s
+  egress lockdown (on by default), NetworkPolicies also block any direct model egress from
+  `kagent` and `ate-system`. `deploy.sh` refuses to deploy if the gateway is missing.
 - **The tools server passes its own checks:** non-root UID 65532, read-only root
   filesystem, all capabilities dropped, `RuntimeDefault` seccomp.
 - **arm64.** Every image is multi-arch, checked against the registry manifests on
@@ -55,7 +56,7 @@ kagent 1.0 with Agent Substrate and Agent Gateway routing to a model, which `ins
 at the repo root sets up:
 
 ```bash
-./install.sh --create-cluster --llm host --llm-model qwen3:8b --agentgateway
+./install.sh --create-cluster --llm host --llm-model qwen3:8b
 ```
 
 Tool calling needs a model that handles it well. `qwen3:8b` works for a demo; `qwen3:14b`
@@ -106,7 +107,7 @@ kubectl apply -f 10-demo-offender.yaml
 It is harmless by construction: every container runs `sleep infinity`, every host mount
 is `readOnly`, no service account token is mounted, and there is no escape payload. Still,
 run it only on a local test cluster and delete it afterwards. The containerd socket mount
-uses `type: Socket`, which matches kind nodes; on a cluster without that socket the pod
+uses `type: Socket`, which matches `kindest/node` images (Apple `container` and kind clusters); on a cluster without that socket the pod
 stays in `ContainerCreating`, and the agent still catches it, because it inspects the spec.
 
 ## Troubleshooting
@@ -127,7 +128,7 @@ stays in `ContainerCreating`, and the agent still catches it, because it inspect
 
 These manifests were written against the kagent 1.0.1 docs and the kagent-tools 0.3.2
 source, and validated for syntax only. They have not run on a live cluster: the cloud
-sandbox they were written in couldn't start kind (cgroup v1 host) or pull ghcr.io image
+sandbox they were written in couldn't start a local cluster (cgroup v1 host) or pull ghcr.io image
 layers. First run on your Mac is the real test.
 
 ## Sources

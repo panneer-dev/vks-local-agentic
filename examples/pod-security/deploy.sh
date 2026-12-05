@@ -7,7 +7,7 @@
 #   ./deploy.sh truth       print the raw pod fields with kubectl, to check the agent's report
 #   ./deploy.sh down        remove everything this demo created
 #
-# Env: MODEL (default: the model in ModelConfig kagent/local-llm, else qwen3:8b),
+# Env: MODEL (default: the model in ModelConfig kagent/agentgateway-model, else qwen3:8b),
 #      KAGENT_NS (kagent), AGW_NS (agentgateway-system), KAGENT_URL (port-forward if unset).
 # Works with the bash 3.2 that ships with macOS.
 set -euo pipefail
@@ -33,12 +33,12 @@ preflight() {
     || warn "WorkerPool $KAGENT_NS/kagent-default not found; the SandboxAgent will not become Ready"
   # The agent may only reach models through Agent Gateway, so refuse to deploy without it.
   kubectl -n "$AGW_NS" get svc agentgateway-proxy >/dev/null 2>&1 \
-    || die "Agent Gateway (svc $AGW_NS/agentgateway-proxy) not found. Run ../../install.sh --llm host --agentgateway"
+    || die "Agent Gateway (svc $AGW_NS/agentgateway-proxy) not found. Run ../../install.sh first"
   kubectl -n "$AGW_NS" get httproute >/dev/null 2>&1 && \
     [ -n "$(kubectl -n "$AGW_NS" get httproute -o name 2>/dev/null)" ] \
     || warn "no HTTPRoute in $AGW_NS: the gateway has no model route yet"
-  kubectl -n "$KAGENT_NS" get secret local-llm-key >/dev/null 2>&1 \
-    || die "secret $KAGENT_NS/local-llm-key missing (install.sh creates it with --llm)"
+  kubectl -n "$KAGENT_NS" get secret agentgateway-client-key >/dev/null 2>&1 \
+    || die "secret $KAGENT_NS/agentgateway-client-key missing (install.sh creates it)"
   local arch
   arch="$(kubectl get nodes -o jsonpath='{.items[*].status.nodeInfo.architecture}')"
   ok "node architectures: ${arch} (all images here are multi-arch)"
@@ -47,7 +47,7 @@ preflight() {
 model() {
   if [ -n "${MODEL:-}" ]; then echo "$MODEL"; return; fi
   local m
-  m="$(kubectl -n "$KAGENT_NS" get modelconfig local-llm -o jsonpath='{.spec.model}' 2>/dev/null || true)"
+  m="$(kubectl -n "$KAGENT_NS" get modelconfig agentgateway-model -o jsonpath='{.spec.model}' 2>/dev/null || true)"
   echo "${m:-qwen3:8b}"
 }
 
