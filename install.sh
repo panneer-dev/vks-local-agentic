@@ -14,7 +14,7 @@ set -Eeuo pipefail
 # ----------------------------- pinned versions -------------------------------
 # Override any of these through the environment, e.g. KAGENT_VERSION=1.0.2 ./install.sh
 # Checked against upstream docs on 2026-12-05.
-INSTALLER_REV="2026-12-06.5"   # bumped on every change; printed at start and by 'agentpocctl version'
+INSTALLER_REV="2026-12-06.6"   # bumped on every change; printed at start and by 'agentpocctl version'
 : "${KAGENT_VERSION:=1.0.1}"                 # kagent CLI + charts (kagent.dev/docs/kagent/latest/setup/installation)
 : "${NODE_IMAGE:=docker.io/kindest/node:v1.37.0}" # `container cluster` defaults to v1.35.x; kagent 1.0 / Substrate 1.0 need 1.37+
 : "${MIN_CONTAINER_VERSION:=1.7.1}"          # apple/container with the `container cluster` command (renamed from `k8s`)
@@ -1569,6 +1569,29 @@ spec:
 EOF
     ok "${LLM_NS}: the in-cluster LLM accepts traffic only from ${AGW_NS}"
   fi
+  # Cilium doesn't let ipBlock rules select cluster nodes (its default
+  # policy-cidr-match-mode), and the API server runs on the control-plane node, so the
+  # policy above would cut the kagent controller and Substrate off from the API server
+  # (kagent UI: "Could not load model configurations: the operation timed out").
+  # Allow it by entity; Cilium adds this to the NetworkPolicy's allows.
+  if kubectl get crd ciliumnetworkpolicies.cilium.io >/dev/null 2>&1 || { $DRY_RUN && [ "$CNI" = "cilium" ]; }; then
+    for ns in "$KAGENT_NS" ate-system; do
+      if ! $DRY_RUN && ! kubectl get ns "$ns" >/dev/null 2>&1; then continue; fi
+      kapply >/dev/null <<EOF
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: allow-kube-apiserver
+  namespace: ${ns}
+  labels: {app.kubernetes.io/part-of: kagent-local}
+spec:
+  endpointSelector: {}
+  egress:
+  - toEntities: [kube-apiserver]
+EOF
+    done
+    ok "Cilium: kagent and ate-system pods may reach the API server (toEntities kube-apiserver)"
+  fi
   if ! $DRY_RUN && ! kubectl -n kube-system get ds cilium >/dev/null 2>&1; then
     warn "no Cilium found: the bundled kindnet may not enforce NetworkPolicy. './install.sh verify' shows"
     warn "whether direct paths are really blocked; if not, recreate the cluster with --cni cilium"
@@ -2161,6 +2184,10 @@ verify_model_path() {
   # where non-sandboxed agents run.
   for ns in ate-system "$KAGENT_NS"; do
     kubectl get ns "$ns" >/dev/null 2>&1 || continue
+    # The lockdown must not cut pods off from the API server (kagent controller, Substrate).
+    code=$(probe "$ns" "curl -sk -o /dev/null -w '%{http_code}' -m 5 https://kubernetes.default.svc/version")
+    case "$code" in 000|"") bad "${ns} -> Kubernetes API server: no answer (the egress policy blocks it; kagent UI will time out)"; fails=1;;
+      *) ok "${ns} -> Kubernetes API server: reachable (HTTP ${code})";; esac
     code=$(probe "$ns" "curl -s -o /dev/null -w '%{http_code}' -m 120 -H 'Content-Type: application/json' -H 'Authorization: Bearer ${GATEWAY_CLIENT_KEY}' -d \"${body}\" ${AGW_URL}/chat/completions")
     if [ "$code" = "200" ]; then ok "${ns} -> Agent Gateway -> ${MODEL}: HTTP 200"
     else bad "${ns} -> Agent Gateway: HTTP ${code:-no answer}"; fails=1; fi
