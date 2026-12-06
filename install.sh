@@ -31,6 +31,9 @@ set -Eeuo pipefail
 : "${JAEGER_IMAGE:=jaegertracing/jaeger:latest}"   # Jaeger v2 (OTel-collector based), multi-arch
 : "${TEMPO_CHART_VERSION:=1.24.4}"           # grafana/tempo (agentgateway's OTel stack guide)
 : "${GRAFANA_CHART_VERSION:=}"               # grafana/grafana; empty = latest
+: "${HOSTPATH_CSI_VERSION:=v1.19.0}"         # kubernetes-csi/csi-driver-host-path (deploy/kubernetes-latest): Mac block storage
+: "${SNAPSHOTTER_VERSION:=v8.7.0}"           # kubernetes-csi/external-snapshotter: VolumeSnapshot CRDs + snapshot-controller
+: "${CSI_NFS_CHART_VERSION:=4.13.6}"         # kubernetes-csi/csi-driver-nfs chart: Mac file storage (NFS from macOS)
 
 # ----------------------------- defaults --------------------------------------
 CMD="install"
@@ -56,6 +59,17 @@ LLM_URL=""                 # external: any OpenAI-compatible base URL (LM Studio
 LLM_MODEL="qwen3:8b"
 LLM_HOST_IP=""
 LLM_PVC_SIZE="40Gi"
+# Storage
+STORAGE_CLASS=""           # StorageClass for every PVC this script creates (Ollama, step-ca); empty = cluster default
+STORAGE="auto"             # Mac provisioner: auto (block on an Apple container cluster, none elsewhere) | none | block | file | block,file
+STORAGE_DEFAULT=true       # make the Mac block (or file) class the cluster default StorageClass
+BLOCK_CLASS="block"        # name of the Mac block StorageClass (CSI hostpath: RWO, raw block, snapshots, expansion)
+FILE_CLASS="file"          # name of the Mac file StorageClass (NFS: RWX, snapshots, expansion)
+NFS_SERVER=""              # file: NFS server; empty = the Mac itself (macOS nfsd, exported to the container network only)
+NFS_SHARE=""               # file: export path on the server (default: NFS_HOST_PATH when the Mac serves it)
+NFS_HOST_PATH="/Users/Shared/agentpoc-nfs"
+NFS_MOUNT_OPTIONS="nfsvers=3,tcp,hard,nolock"
+NFS_CONTROLLER_REPLICAS=1
 AGENTGATEWAY=false         # forced on whenever kagent or a local LLM is installed: models are only reached through it
 MODEL=""                   # model name the gateway serves; defaults per provider
 EGRESS_LOCKDOWN="on"       # on | off: NetworkPolicies so kagent/Substrate pods can only reach models via the gateway
@@ -91,6 +105,7 @@ VALUES_STEP_CA=""
 VALUES_CILIUM=""
 VALUES_TEMPO=""
 VALUES_GRAFANA=""
+VALUES_CSI_NFS=""
 CERT_MANAGER=false
 TRUST_MANAGER=false
 PKI="none"                 # none | cert-manager | step-ca
@@ -113,6 +128,8 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 CONFIG_KEYS="CREATE_CLUSTER CLUSTER_NAME WORKERS NODE_CPUS NODE_MEMORY WORKER_CPUS WORKER_MEMORY NODE_IMAGE
 CNI CNI_MANIFEST SHARED_IMAGE_STORE REGISTRY_MODE REGISTRY_URL REGISTRY_PORT
 INSTALL_KAGENT KAGENT_VERSION PROVIDER MODEL LLM LLM_MODEL LLM_URL LLM_HOST_IP LLM_PVC_SIZE
+STORAGE_CLASS STORAGE STORAGE_DEFAULT BLOCK_CLASS FILE_CLASS NFS_SERVER NFS_SHARE NFS_HOST_PATH NFS_MOUNT_OPTIONS
+NFS_CONTROLLER_REPLICAS VALUES_CSI_NFS HOSTPATH_CSI_VERSION SNAPSHOTTER_VERSION CSI_NFS_CHART_VERSION
 GATEWAY_BACKEND_FILE EGRESS_LOCKDOWN TRACING TRACING_BACKEND OTLP_ENDPOINT COLLECTOR_CONFIG_FILE
 CERT_MANAGER TRUST_MANAGER PKI ADDONS RENDER_DIR
 WORKERPOOL_REPLICAS GATEWAY_REPLICAS COLLECTOR_REPLICAS OLLAMA_REPLICAS OLLAMA_CPU OLLAMA_MEMORY
@@ -121,9 +138,9 @@ VALUES_KAGENT VALUES_AGENTGATEWAY VALUES_CERT_MANAGER VALUES_TRUST_MANAGER VALUE
 VALUES_TEMPO VALUES_GRAFANA
 AGW_VERSION GWAPI_VERSION CERT_MANAGER_VERSION TRUST_MANAGER_VERSION CILIUM_VERSION OLLAMA_IMAGE
 SUBSTRATE_WORKER_IMAGE OTEL_COLLECTOR_IMAGE JAEGER_IMAGE TEMPO_CHART_VERSION GRAFANA_CHART_VERSION MIN_CONTAINER_VERSION"
-BOOL_KEYS="CREATE_CLUSTER SHARED_IMAGE_STORE INSTALL_KAGENT TRACING CERT_MANAGER TRUST_MANAGER"
+BOOL_KEYS="CREATE_CLUSTER SHARED_IMAGE_STORE INSTALL_KAGENT TRACING CERT_MANAGER TRUST_MANAGER STORAGE_DEFAULT"
 PATH_KEYS="CNI_MANIFEST GATEWAY_BACKEND_FILE COLLECTOR_CONFIG_FILE RENDER_DIR VALUES_KAGENT VALUES_AGENTGATEWAY
-VALUES_CERT_MANAGER VALUES_TRUST_MANAGER VALUES_STEP_CA VALUES_CILIUM VALUES_TEMPO VALUES_GRAFANA"
+VALUES_CERT_MANAGER VALUES_TRUST_MANAGER VALUES_STEP_CA VALUES_CILIUM VALUES_TEMPO VALUES_GRAFANA VALUES_CSI_NFS"
 
 # ----------------------------- output helpers --------------------------------
 if [ -t 1 ]; then C_B=$'\033[1m'; C_G=$'\033[32m'; C_Y=$'\033[33m'; C_R=$'\033[31m'; C_0=$'\033[0m'
@@ -182,7 +199,9 @@ COMMANDS
                    (no args: everything this script uses + every image running in
                    the kagent, Substrate, gateway, LLM, telemetry and cert-manager namespaces)
   verify           probe the model path from inside the cluster: through Agent
-                   Gateway must work, direct to Ollama / provider APIs must be blocked
+                   Gateway must work, direct to Ollama / provider APIs must be blocked;
+                   also checks the storage class (PVC write/read, snapshot for block)
+  verify-storage   only the storage check
   models           list suggested Ollama models for --llm-model
 
 CONFIG
@@ -233,6 +252,24 @@ LOCAL LLM
                            gateway of the `container` default network, e.g. 192.168.64.1)
   --llm-pvc-size SIZE      model cache PVC for --llm cluster (default: 40Gi)
 
+STORAGE
+  --storage-class NAME     StorageClass for the PVCs this script creates (Ollama model cache,
+                           step-ca DB); also passed to add-ons and examples as STORAGE_CLASS.
+                           Use it on clusters whose storage is already managed (no provisioner
+                           is installed there). Default: the Mac class below, else the
+                           cluster's default StorageClass
+  --storage MODE           provisioner for the local Mac (Apple container) cluster only:
+                           auto (default: block on an Apple container cluster, none elsewhere)
+                           none | block | file | block,file
+                           block = EBS-style volumes from the CSI hostpath driver on the node
+                                   VM's disk: RWO, raw block, snapshots, expansion
+                           file  = NFS (csi-driver-nfs) from the Mac itself: RWX across nodes,
+                                   snapshots, expansion; asks before editing /etc/exports (sudo)
+  --no-default-storage-class  don't make the Mac class the cluster default
+  --nfs-server HOST        file: use this NFS server instead of the Mac (--nfs-share PATH)
+  --nfs-path DIR           file: directory the Mac exports (default: /Users/Shared/agentpoc-nfs)
+  --nfs-mount-options O    file: default nfsvers=3,tcp,hard,nolock (macOS nfsd serves NFSv3)
+
 GATEWAY / CERTS / PKI
   Agent Gateway is always installed with kagent or --llm: every ModelConfig points at
   it, and it is the only path from the cluster to a model.
@@ -261,9 +298,9 @@ TRACING
 
 SCALE AND OVERRIDES
   --values COMP=FILE       extra Helm values for: kagent, agentgateway, cert-manager,
-                           trust-manager, step-ca, cilium, tempo, grafana (repeatable)
+                           trust-manager, step-ca, cilium, tempo, grafana, csi-nfs (repeatable)
   --scale COMP=N           workerpool (Substrate sandbox workers), gateway, collector,
-                           ollama (--llm cluster StatefulSet)
+                           ollama (--llm cluster StatefulSet), nfs-controller (--storage file)
   --resources COMP=K=V,..  ollama: cpu, memory, cpu-limit, memory-limit
                            collector: cpu, memory, memory-limit;  jaeger: memory-limit
   --addon PATH             after install, apply PATH (*.yaml) or run it (*.sh); a
@@ -349,7 +386,7 @@ parse_args() {
   done
   if [ $# -gt 0 ]; then
     case "$1" in
-      install|preflight|models|verify) CMD="$1"; shift;;
+      install|preflight|models|verify|verify-storage) CMD="$1"; shift;;
       check-images) CMD="check-images"; shift; CHECK_IMAGES="$*"; set --;;
       push-image) CMD="push-image"; shift; PUSH_IMAGE="${1:-}"; [ -n "$PUSH_IMAGE" ] || die "push-image needs an image"; shift;;
     esac
@@ -384,7 +421,7 @@ parse_args() {
           kagent) VALUES_KAGENT="$v";; agentgateway) VALUES_AGENTGATEWAY="$v";;
           cert-manager) VALUES_CERT_MANAGER="$v";; trust-manager) VALUES_TRUST_MANAGER="$v";;
           step-ca) VALUES_STEP_CA="$v";; cilium) VALUES_CILIUM="$v";;
-          tempo) VALUES_TEMPO="$v";; grafana) VALUES_GRAFANA="$v";;
+          tempo) VALUES_TEMPO="$v";; grafana) VALUES_GRAFANA="$v";; csi-nfs) VALUES_CSI_NFS="$v";;
           *) die "--values: unknown component '$c'";;
         esac; shift;;
       --scale)
@@ -393,7 +430,8 @@ parse_args() {
         case "$c" in
           workerpool) WORKERPOOL_REPLICAS="$v";; gateway) GATEWAY_REPLICAS="$v";;
           collector) COLLECTOR_REPLICAS="$v";; ollama) OLLAMA_REPLICAS="$v";;
-          *) die "--scale: unknown component '$c' (workerpool, gateway, collector, ollama)";;
+          nfs-controller) NFS_CONTROLLER_REPLICAS="$v";;
+          *) die "--scale: unknown component '$c' (workerpool, gateway, collector, ollama, nfs-controller)";;
         esac; shift;;
       --resources)
         read -r c v <<< "$(set_kv --resources "$2")"
@@ -417,6 +455,13 @@ parse_args() {
       --llm-model) LLM_MODEL="$2"; shift;;
       --llm-host-ip) LLM_HOST_IP="$2"; shift;;
       --llm-pvc-size) LLM_PVC_SIZE="$2"; shift;;
+      --storage-class) STORAGE_CLASS="$2"; shift;;
+      --storage) STORAGE="$2"; shift;;
+      --no-default-storage-class) STORAGE_DEFAULT=false;;
+      --nfs-server) NFS_SERVER="$2"; shift;;
+      --nfs-share) NFS_SHARE="$2"; shift;;
+      --nfs-path) NFS_HOST_PATH="$2"; shift;;
+      --nfs-mount-options) NFS_MOUNT_OPTIONS="$2"; shift;;
       --agentgateway) AGENTGATEWAY=true;;   # kept for compatibility; it is on by default now
       --model) MODEL="$2"; MODEL_SET=true; shift;;
       --egress-lockdown) EGRESS_LOCKDOWN="$2"; shift;;
@@ -442,6 +487,8 @@ parse_args() {
   if $TRACING && [ "$TRACING_BACKEND" = "otlp" ] && [ -z "$OTLP_ENDPOINT" ]; then die "--tracing-backend otlp needs --otlp-endpoint"; fi
   if [ -n "$GATEWAY_BACKEND_FILE" ] && ! $MODEL_SET && [ -z "$MODEL" ]; then die "--gateway-backend needs --model (the model name kagent sends)"; fi
   case "$PKI" in none|cert-manager|step-ca) ;; *) die "--pki must be none|cert-manager|step-ca";; esac
+  case "$STORAGE" in auto|none|block|file|block,file|file,block) ;; *) die "--storage must be auto|none|block|file|block,file";; esac
+  if [ -n "$NFS_SERVER" ] && [ -z "$NFS_SHARE" ]; then die "--nfs-server needs --nfs-share PATH"; fi
   [ "$PKI" = "cert-manager" ] && { CERT_MANAGER=true; TRUST_MANAGER=true; }
   if [ "$PROVIDER" = "auto" ]; then
     if [ "$LLM" != "none" ]; then PROVIDER="local"; else PROVIDER="openai"; fi
@@ -569,6 +616,8 @@ cluster_images() {
   for ns in kube-system "$KAGENT_NS" ate-system podcertificate-controller-system "$AGW_NS" "$LLM_NS" cert-manager step-ca "$TEL_NS"; do
     kubectl get pods -n "$ns" -o jsonpath='{range .items[*]}{range .spec.initContainers[*]}{.image}{"\n"}{end}{range .spec.containers[*]}{.image}{"\n"}{end}{end}' 2>/dev/null || true
   done
+  kubectl get pods -A -l app.kubernetes.io/part-of=csi-driver-host-path \
+    -o jsonpath='{range .items[*]}{range .spec.containers[*]}{.image}{"\n"}{end}{end}' 2>/dev/null || true
   # WorkerPool worker / sandbox images (field names vary between Substrate releases).
   kubectl get workerpools.ate.dev -A -o yaml 2>/dev/null | grep -Ei '^[[:space:]-]*[a-z]*image:[[:space:]]' | awk '{print $NF}' | tr -d '"' || true
 }
@@ -881,6 +930,7 @@ preflight() {
   local alloc
   alloc=$(kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.name}{" cpu="}{.status.allocatable.cpu}{" mem="}{.status.allocatable.memory}{"\n"}{end}' 2>/dev/null || true)
   printf '%s\n' "$alloc" | sed '/^$/d; s/^/  · /'
+  storage_preflight
 
   # Other components already present
   kubectl get ns ate-system >/dev/null 2>&1 && ok "Agent Substrate namespace ate-system already exists (install will upgrade)"
@@ -1042,7 +1092,8 @@ spec:
   volumeClaimTemplates:
   - metadata: {name: models}
     spec:
-      accessModes: ["ReadWriteOnce"]
+      accessModes: ["ReadWriteOnce"]${STORAGE_CLASS:+
+      storageClassName: ${STORAGE_CLASS}}
       resources:
         requests:
           storage: ${LLM_PVC_SIZE}
@@ -1647,7 +1698,8 @@ install_pki_step_ca() {
   # shellcheck disable=SC2086
   helm_up "$VALUES_STEP_CA" step-certificates smallstep/step-certificates -n step-ca --create-namespace \
     -f "$values" --set inject.secrets.ca_password="$(base64 < "$pw" | tr -d '\n')" \
-    --set inject.secrets.provisioner_password="$(base64 < "$pw" | tr -d '\n')" $verflag --wait
+    --set inject.secrets.provisioner_password="$(base64 < "$pw" | tr -d '\n')" $verflag \
+    ${STORAGE_CLASS:+--set ca.db.storageClass="$STORAGE_CLASS"} --wait
   ok "step-ca at https://step-certificates.step-ca.svc.cluster.local (values + password in $STATE_DIR/step-ca)"
 }
 
@@ -1751,7 +1803,7 @@ run_addon_file() {
 }
 run_addons() {
   [ -n "$ADDONS" ] || return 0
-  export KUBE_CONTEXT KAGENT_NS AGW_NS AGW_URL TEL_NS LLM_NS MODEL PROVIDER OTEL_HTTP DRY_RUN
+  export KUBE_CONTEXT KAGENT_NS AGW_NS AGW_URL TEL_NS LLM_NS MODEL PROVIDER OTEL_HTTP DRY_RUN STORAGE_CLASS
   KUBE_CONTEXT=$(kubectl config current-context 2>/dev/null || true)
   export REGISTRY_PREFIX; REGISTRY_PREFIX=$(registry_prefix)
   export MODEL_CONFIG="agentgateway-model"
@@ -1762,6 +1814,290 @@ run_addons() {
     elif [ -f "$a" ]; then run_addon_file "$a"
     else die "add-on not found: $a"; fi
   done
+}
+
+
+# ----------------------------- storage ---------------------------------------
+# Managed clusters (DC): nothing is installed; --storage-class names the class to use.
+# Local Mac (Apple container) cluster: a provisioner, because kind's node image only has
+# local-path (no snapshots, no raw block, no expansion, no RWX).
+storage_has() { case ",$STORAGE," in *",$1,"*) return 0;; *) return 1;; esac; }
+
+resolve_storage() {
+  local apple=false
+  if $CREATE_CLUSTER || is_apple_cluster; then apple=true; fi
+  if [ "$STORAGE" = "auto" ]; then
+    if $apple; then STORAGE="block"; else STORAGE="none"; fi
+  elif [ "$STORAGE" != "none" ] && ! $apple; then
+    $FORCE || die "--storage ${STORAGE} is for the local Mac (Apple container) cluster. This cluster's storage is managed: pass --storage-class NAME instead (or --force)"
+    warn "installing --storage ${STORAGE} on a cluster that isn't an Apple container cluster (--force)"
+  fi
+  if [ -z "$STORAGE_CLASS" ]; then
+    if storage_has block; then STORAGE_CLASS="$BLOCK_CLASS"; elif storage_has file; then STORAGE_CLASS="$FILE_CLASS"; fi
+  fi
+  return 0
+}
+
+storage_preflight() {
+  if [ "$STORAGE" != "none" ]; then
+    ok "storage: will install ${STORAGE} provisioner(s); PVCs use StorageClass ${STORAGE_CLASS}"
+    return 0
+  fi
+  local def
+  def=$(kubectl get storageclass -o jsonpath='{range .items[?(@.metadata.annotations.storageclass\.kubernetes\.io/is-default-class=="true")]}{.metadata.name}{" "}{end}' 2>/dev/null || true)
+  if [ -n "$STORAGE_CLASS" ]; then
+    if kubectl get storageclass "$STORAGE_CLASS" >/dev/null 2>&1; then
+      ok "storage: StorageClass ${STORAGE_CLASS} ($(kubectl get storageclass "$STORAGE_CLASS" -o jsonpath='{.provisioner}' 2>/dev/null))"
+    else
+      bad "storage: StorageClass ${STORAGE_CLASS} not found (kubectl get storageclass)"; PRE_FAIL=1
+    fi
+    [ -z "$def" ] || [ "$def" = "$STORAGE_CLASS " ] || warn "storage: kagent's bundled dev Postgres uses the default class (${def% }), not ${STORAGE_CLASS}"
+  elif [ -n "$def" ]; then ok "storage: default StorageClass ${def% }"
+  else warn "storage: no default StorageClass and no --storage-class; PVCs (Ollama cache, kagent dev Postgres) will stay Pending"; fi
+}
+
+# Download a manifest and apply it (kept in --render-dir like everything else).
+kapply_url() {
+  local tmp; tmp=$(mktemp "${TMPDIR:-/tmp}/kagent-local-url.XXXXXX")
+  curl -fsSL "$1" -o "$tmp" || { rm -f "$tmp"; die "download failed: $1"; }
+  kapply < "$tmp"; rm -f "$tmp"
+}
+
+SNAPSHOT_SUPPORT_DONE=false
+install_snapshot_support() {
+  $SNAPSHOT_SUPPORT_DONE && return 0
+  SNAPSHOT_SUPPORT_DONE=true
+  local base="https://raw.githubusercontent.com/kubernetes-csi/external-snapshotter/${SNAPSHOTTER_VERSION}" r
+  if kubectl get crd volumesnapshots.snapshot.storage.k8s.io >/dev/null 2>&1 && ! $DRY_RUN; then
+    ok "VolumeSnapshot CRDs present"
+  else
+    for r in volumesnapshotclasses volumesnapshotcontents volumesnapshots; do
+      kapply_url "${base}/client/config/crd/snapshot.storage.k8s.io_${r}.yaml" >/dev/null
+    done
+    ok "VolumeSnapshot CRDs ${SNAPSHOTTER_VERSION}"
+  fi
+  if kubectl get pods -A -o jsonpath='{..image}' 2>/dev/null | tr ' ' '\n' | grep -q '/snapshot-controller:'; then
+    ok "snapshot-controller running"
+  else
+    kapply_url "${base}/deploy/kubernetes/snapshot-controller/rbac-snapshot-controller.yaml" >/dev/null
+    kapply_url "${base}/deploy/kubernetes/snapshot-controller/setup-snapshot-controller.yaml" >/dev/null
+    ok "snapshot-controller ${SNAPSHOTTER_VERSION} (kube-system)"
+  fi
+}
+
+storage_class_annotations() { # yaml annotations block for our classes
+  if $STORAGE_DEFAULT && [ "$1" = "$STORAGE_CLASS" ]; then
+    printf '  annotations: {storageclass.kubernetes.io/is-default-class: "true"}\n'
+  fi
+}
+
+make_default_class() {
+  $STORAGE_DEFAULT || return 0
+  local c
+  for c in $(kubectl get storageclass -o name 2>/dev/null); do
+    [ "$c" = "storageclass.storage.k8s.io/$1" ] && continue
+    run kubectl annotate "$c" storageclass.kubernetes.io/is-default-class=false --overwrite >/dev/null
+  done
+  ok "default StorageClass: $1"
+}
+
+# block: csi-driver-host-path, applied the way its deploy/kubernetes-latest/deploy.sh does
+# (sidecar RBAC at the versions its StatefulSet pins, then the driver), without running
+# that script (it needs GNU sed). Volumes are files / loop devices on the node VM's disk.
+install_storage_block() {
+  log "Block storage (EBS-style): CSI hostpath driver ${HOSTPATH_CSI_VERSION}, StorageClass ${BLOCK_CLASS}"
+  install_snapshot_support
+  local raw="https://raw.githubusercontent.com/kubernetes-csi" plugin tag sidecar
+  # deploy/kubernetes-latest is a git symlink chain (latest -> 1.36 -> 1.35); raw URLs return
+  # a symlink's target as text, so follow it.
+  local base="${raw}/csi-driver-host-path/${HOSTPATH_CSI_VERSION}/deploy" d="kubernetes-latest" next _
+  for _ in 1 2 3 4; do
+    next=$(curl -fsSL "${base}/${d}" 2>/dev/null | head -c 64 || true)
+    case "$next" in kubernetes-[0-9a-z.-]*) d="$next";; *) break;; esac
+  done
+  local dir="${base}/${d}/hostpath"
+  plugin=$(mktemp "${TMPDIR:-/tmp}/hostpath-plugin.XXXXXX")
+  curl -fsSL "${dir}/csi-hostpath-plugin.yaml" -o "$plugin" || die "download failed: ${dir}/csi-hostpath-plugin.yaml"
+  for sidecar in provisioner attacher resizer snapshotter; do
+    tag=$(sed -n "s|.*image: *[^ ]*/csi-${sidecar}:\\([^ ]*\\).*|\\1|p" "$plugin" | head -1)
+    [ -n "$tag" ] || die "csi-${sidecar} image not found in ${dir}/csi-hostpath-plugin.yaml"
+    case "$sidecar" in
+      snapshotter) kapply_url "${raw}/external-snapshotter/${tag}/deploy/kubernetes/csi-snapshotter/rbac-csi-snapshotter.yaml" >/dev/null;;
+      *) kapply_url "${raw}/external-${sidecar}/${tag}/deploy/kubernetes/rbac.yaml" >/dev/null;;
+    esac
+  done
+  ok "sidecar RBAC (provisioner, attacher, resizer, snapshotter)"
+  kapply_url "${dir}/csi-hostpath-driverinfo.yaml" >/dev/null
+  kapply < "$plugin" >/dev/null; rm -f "$plugin"
+  kapply_url "${dir}/csi-hostpath-snapshotclass.yaml" >/dev/null
+  run kubectl annotate volumesnapshotclass csi-hostpath-snapclass snapshot.storage.kubernetes.io/is-default-class=true --overwrite >/dev/null
+  kapply >/dev/null <<EOF
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: ${BLOCK_CLASS}
+  labels: {app.kubernetes.io/part-of: kagent-local}
+$(storage_class_annotations "$BLOCK_CLASS")
+provisioner: hostpath.csi.k8s.io
+reclaimPolicy: Delete
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: true
+EOF
+  [ "$STORAGE_CLASS" = "$BLOCK_CLASS" ] && make_default_class "$BLOCK_CLASS"
+  if ! $DRY_RUN; then
+    kubectl -n default rollout status statefulset/csi-hostpathplugin --timeout=5m >/dev/null && ok "csi-hostpathplugin ready (namespace default)"
+  fi
+  local nodes; nodes=$(kubectl get nodes -o name 2>/dev/null | wc -l | tr -d ' ')
+  if [ "${nodes:-1}" -gt 1 ] || [ "${WORKERS:-0}" -gt 0 ]; then
+    warn "block volumes live on the node running csi-hostpathplugin-0, so pods using them are scheduled there; use --storage block,file for volumes any node can mount"
+  fi
+  ok "StorageClass ${BLOCK_CLASS}: RWO, volumeMode Filesystem or Block, VolumeSnapshotClass csi-hostpath-snapclass, expansion"
+}
+
+# The Mac as NFS server for the node VMs: export one directory to the container network only.
+setup_nfs_host_export() {
+  local ip="$1" net line
+  [ "$(uname -s)" = "Darwin" ] || die "--storage file without --nfs-server needs macOS (the Mac serves NFS)"
+  net="${ip%.*}.0"
+  line="${NFS_HOST_PATH} -alldirs -mapall=$(id -u):$(id -g) -network ${net} -mask 255.255.255.0"
+  if grep -qF "${NFS_HOST_PATH} " /etc/exports 2>/dev/null; then
+    ok "/etc/exports already exports ${NFS_HOST_PATH}"
+  else
+    log "macOS NFS export for the node VMs (needs sudo):"
+    echo "    ${line}"
+    confirm "  Create ${NFS_HOST_PATH}, append this line to /etc/exports and enable nfsd?" \
+      || die "add the line to /etc/exports yourself (sudo nfsd checkexports && sudo nfsd enable), then rerun"
+    run mkdir -p "$NFS_HOST_PATH"
+    if $DRY_RUN; then echo "  [dry-run] echo '${line}' | sudo tee -a /etc/exports"
+    else printf '%s\n' "$line" | sudo tee -a /etc/exports >/dev/null; fi
+    run sudo nfsd checkexports
+    run sudo nfsd enable
+    run sudo nfsd update
+  fi
+  if ! $DRY_RUN && have showmount && ! showmount -e "$ip" 2>/dev/null | grep -qF "$NFS_HOST_PATH"; then
+    warn "showmount -e ${ip} doesn't list ${NFS_HOST_PATH} yet. If nfsd logs 'Operation not permitted', give /sbin/nfsd Full Disk Access (System Settings > Privacy & Security)"
+  fi
+}
+
+install_storage_file() {
+  local server="$NFS_SERVER" share="$NFS_SHARE" vf="$STATE_DIR/csi-nfs-values.yaml" o opts=""
+  if [ -z "$server" ]; then
+    server=$(host_ip_for_cluster); [ -n "$server" ] || die "could not find the Mac's address on the container network (--llm-host-ip IP)"
+    share="$NFS_HOST_PATH"
+    setup_nfs_host_export "$server"
+  fi
+  log "File storage: csi-driver-nfs ${CSI_NFS_CHART_VERSION} -> ${server}:${share}, StorageClass ${FILE_CLASS}"
+  install_snapshot_support
+  mkdir -p "$STATE_DIR"
+  cat > "$vf" <<EOF
+controller:
+  replicas: ${NFS_CONTROLLER_REPLICAS}
+externalSnapshotter: {enabled: false}   # snapshot-controller is installed separately
+EOF
+  run helm repo add csi-driver-nfs https://kubernetes-csi.github.io/csi-driver-nfs >/dev/null 2>&1 || true
+  run helm repo update csi-driver-nfs >/dev/null
+  helm_up "$VALUES_CSI_NFS" csi-driver-nfs csi-driver-nfs/csi-driver-nfs -n kube-system \
+    --version "$CSI_NFS_CHART_VERSION" -f "$vf" --wait
+  for o in $(echo "$NFS_MOUNT_OPTIONS" | tr ',' ' '); do opts="${opts}
+  - ${o}"; done
+  kapply >/dev/null <<EOF
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: ${FILE_CLASS}
+  labels: {app.kubernetes.io/part-of: kagent-local}
+$(storage_class_annotations "$FILE_CLASS")
+provisioner: nfs.csi.k8s.io
+parameters:
+  server: ${server}
+  share: ${share}
+reclaimPolicy: Delete
+volumeBindingMode: Immediate
+allowVolumeExpansion: true
+mountOptions:${opts}
+---
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshotClass
+metadata:
+  name: ${FILE_CLASS}-snapclass
+  labels: {app.kubernetes.io/part-of: kagent-local}
+driver: nfs.csi.k8s.io
+deletionPolicy: Delete
+EOF
+  [ "$STORAGE_CLASS" = "$FILE_CLASS" ] && make_default_class "$FILE_CLASS"
+  ok "StorageClass ${FILE_CLASS}: RWX on every node, VolumeSnapshotClass ${FILE_CLASS}-snapclass, expansion"
+}
+
+install_storage() {
+  [ "$STORAGE" = "none" ] && return 0
+  if storage_has block; then install_storage_block; fi
+  if storage_has file; then install_storage_file; fi
+}
+
+# PVC write/read through each class (RWX for file), plus a snapshot for block.
+verify_storage() {
+  local classes="" c ns="agentpoc-storage-check" mode fail=0 i phase
+  if [ -n "$STORAGE_CLASS" ]; then classes="$STORAGE_CLASS"; fi
+  for c in $(kubectl get storageclass -l app.kubernetes.io/part-of=kagent-local -o jsonpath='{.items[*].metadata.name}' 2>/dev/null); do
+    case " $classes " in *" $c "*) ;; *) classes="${classes:+$classes }$c";; esac
+  done
+  [ -n "$classes" ] || { ok "storage: no --storage-class and no Mac storage classes; skipping storage check"; return 0; }
+  log "Storage check (${classes})"
+  kubectl create namespace "$ns" --dry-run=client -o yaml | kapply >/dev/null
+  for c in $classes; do
+    mode="ReadWriteOnce"
+    [ "$(kubectl get storageclass "$c" -o jsonpath='{.provisioner}' 2>/dev/null)" = "nfs.csi.k8s.io" ] && mode="ReadWriteMany"
+    kapply >/dev/null <<EOF
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: check-${c}, namespace: ${ns}}
+spec:
+  accessModes: [${mode}]
+  storageClassName: ${c}
+  resources: {requests: {storage: 1Gi}}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: check-${c}, namespace: ${ns}}
+spec:
+  restartPolicy: Never
+  securityContext: {runAsNonRoot: true, runAsUser: 65534, fsGroup: 65534, seccompProfile: {type: RuntimeDefault}}
+  containers:
+  - name: check
+    image: alpine:3.22
+    command: ["sh", "-c", "echo ok > /data/check && cat /data/check"]
+    securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+    volumeMounts: [{name: data, mountPath: /data}]
+  volumes: [{name: data, persistentVolumeClaim: {claimName: check-${c}}}]
+EOF
+    $DRY_RUN && continue
+    phase=""
+    for i in $(seq 1 60); do
+      phase=$(kubectl -n "$ns" get pod "check-${c}" -o jsonpath='{.status.phase}' 2>/dev/null || true)
+      case "$phase" in Succeeded|Failed) break;; esac; sleep 3
+    done
+    if [ "$phase" = "Succeeded" ]; then ok "${c}: PVC (${mode}) bound, pod wrote and read a file"
+    else bad "${c}: storage check pod is ${phase:-not running} (kubectl -n ${ns} describe pvc,pod check-${c})"; fail=1; continue; fi
+    if kubectl get volumesnapshotclass -o jsonpath='{.items[*].driver}' 2>/dev/null | tr ' ' '\n' \
+        | grep -qx "$(kubectl get storageclass "$c" -o jsonpath='{.provisioner}')"; then
+      kapply >/dev/null <<EOF
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshot
+metadata: {name: check-${c}, namespace: ${ns}}
+spec:
+  source: {persistentVolumeClaimName: check-${c}}
+EOF
+      for i in $(seq 1 40); do
+        [ "$(kubectl -n "$ns" get volumesnapshot "check-${c}" -o jsonpath='{.status.readyToUse}' 2>/dev/null)" = "true" ] && break; sleep 3
+      done
+      if [ "$(kubectl -n "$ns" get volumesnapshot "check-${c}" -o jsonpath='{.status.readyToUse}' 2>/dev/null)" = "true" ]; then
+        ok "${c}: VolumeSnapshot ready"
+      else bad "${c}: VolumeSnapshot not ready (kubectl -n ${ns} describe volumesnapshot check-${c})"; fail=1; fi
+    fi
+  done
+  if [ "$fail" -eq 0 ] && ! $DRY_RUN; then kubectl delete namespace "$ns" --wait=false >/dev/null 2>&1 || true
+  elif [ "$fail" -ne 0 ]; then warn "left namespace ${ns} for inspection; delete it when done"; fi
+  return "$fail"
 }
 
 # ----------------------------- verify ----------------------------------------
@@ -1852,6 +2188,7 @@ EOF
     tempo)  echo "  Traces:         kubectl -n ${TEL_NS} port-forward svc/grafana 3000:80   ->  http://localhost:3000 (Explore -> Tempo)";;
     otlp)   echo "  Traces:         exported to ${OTLP_ENDPOINT}";;
   esac; fi
+  [ -n "$STORAGE_CLASS" ] && echo "  Storage:        PVCs use StorageClass ${STORAGE_CLASS}$( [ "$STORAGE" != none ] && echo " (Mac provisioner: ${STORAGE})")"
   [ -n "$CONFIG_FILES" ] && echo "  Config:         ${CONFIG_FILES}"
   [ -n "$RENDER_DIR" ] && echo "  Manifests:      ${RENDER_DIR}"
   [ "$EGRESS_LOCKDOWN" = "on" ] && $INSTALL_KAGENT && echo "  Egress:         kagent + ate-system pods can't reach models except through Agent Gateway (./install.sh verify)"
@@ -1874,13 +2211,15 @@ main() {
     push-image) REGISTRY=true; check_host; push_image "$PUSH_IMAGE"; return;;
     check-images) # shellcheck disable=SC2086
                   check_images $CHECK_IMAGES; [ "$ARCH_FAIL" -eq 0 ] || exit 1; return;;
-    verify) $MODEL_SET || MODEL=""; check_images; verify_model_path || exit 1; [ "$ARCH_FAIL" -eq 0 ] || exit 1; return;;
+    verify) $MODEL_SET || MODEL=""; check_images; verify_model_path || exit 1; verify_storage || exit 1; [ "$ARCH_FAIL" -eq 0 ] || exit 1; return;;
+    verify-storage) verify_storage || exit 1; return;;
   esac
 
   check_host
   if $CREATE_CLUSTER; then create_cluster
   else log "Using the current kubecontext: $(kubectl config current-context 2>/dev/null || echo '<none>')"; fi
 
+  resolve_storage
   if [ "$CMD" = "preflight" ]; then
     if preflight; then ok "cluster is ready for Agent Substrate"; else bad "cluster is not ready for Agent Substrate (see above)"; exit 1; fi
     return
@@ -1889,6 +2228,7 @@ main() {
   if $REGISTRY; then setup_registry; fi
   preflight
   check_images
+  install_storage
 
   $CERT_MANAGER && install_cert_manager
   case "$PKI" in cert-manager) install_pki_cert_manager;; step-ca) install_pki_step_ca;; esac

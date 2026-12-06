@@ -35,7 +35,9 @@ COMMANDS
   install [flags]          install everything selected by the config, profile and flags
                            (all install.sh flags work; see: agentpocctl install --help)
   preflight                check the current cluster and print what is missing
-  verify                   prove agents reach models only through Agent Gateway (+ traces)
+  verify                   prove agents reach models only through Agent Gateway (+ traces,
+                           + a PVC/snapshot check of the storage class)
+  verify-storage           only the storage check
   check-images [IMG...]    check images have a variant for the cluster's CPU (arm64)
   push-image IMG           copy an image into the local registry
   models                   list suggested local models
@@ -59,7 +61,7 @@ EXAMPLE PLUGINS
   Any directory with a deploy.sh under examples/ or in AGENTPOC_EXAMPLES_PATH (colon-
   separated). Optional example.env holds DESCRIPTION="..." and ACTIONS="a b c".
   deploy.sh gets AGENTPOC_ROOT, AGENTPOC_CONFIG, KUBE_CONTEXT, KAGENT_NS, AGW_NS, AGW_URL,
-  MODEL_CONFIG and must exit non-zero on failure.
+  MODEL_CONFIG, STORAGE_CLASS (empty = cluster default) and must exit non-zero on failure.
 EOF
 }
 
@@ -112,6 +114,13 @@ installer() { # installer <command> [args...]
   bash "$INSTALLER" "$c" ${flags[@]+"${flags[@]}"} "$@"
 }
 
+# Value of KEY in the config file (last one wins), without quotes or a trailing comment.
+config_get() {
+  [ -n "$CONFIG" ] || return 0
+  sed -n "s/^[[:space:]]*$1=//p" "$CONFIG" | tail -1 \
+    | sed 's/[[:space:]]#.*$//; s/[[:space:]]*$//; s/^"\(.*\)"$/\1/'
+}
+
 # ----------------------------- examples --------------------------------------
 example_dirs() { # every directory holding a deploy.sh, one per line
   local roots="${AGENTPOC_ROOT}/examples" r d
@@ -162,6 +171,7 @@ example_run() {
   export AGW_NS="${AGW_NS:-agentgateway-system}"
   export AGW_URL="${AGW_URL:-http://agentgateway-proxy.${AGW_NS}.svc.cluster.local/v1}"
   export MODEL_CONFIG="${MODEL_CONFIG:-agentgateway-model}"
+  export STORAGE_CLASS="${STORAGE_CLASS:-$(config_get STORAGE_CLASS)}"
   [ "$action" = help ] || log "example ${name}: ${action} (context ${KUBE_CONTEXT:-none})"
   bash "$dir/deploy.sh" "$action" "$@"
 }
@@ -180,6 +190,8 @@ cmd_status() {
         | awk '{printf "  %-55s %-10s %s\n", $1, $2, $3}'
     fi
   done
+  log "StorageClasses"
+  kubectl --context "$ctx" get storageclass --no-headers 2>/dev/null | awk '{printf "  %s\n", $0}' || true
   if kubectl --context "$ctx" get modelconfigs -A >/dev/null 2>&1; then
     log "ModelConfigs"
     kubectl --context "$ctx" get modelconfigs -A --no-headers 2>/dev/null | awk '{printf "  %s/%s\n", $1, $2}'
@@ -209,7 +221,7 @@ cmd_version() {
 }
 
 case "$CMD" in
-  install|preflight|verify|check-images|push-image|models) installer "$CMD" "$@";;
+  install|preflight|verify|verify-storage|check-images|push-image|models) installer "$CMD" "$@";;
   example|examples)
     case "${1:-list}" in
       list|ls) example_list;;
