@@ -44,7 +44,7 @@ Then open the UI and try a sandboxed agent:
 ```bash
 kubectl -n kagent port-forward svc/kagent-ui 8082:8080      # http://localhost:8082
 kubectl apply -f examples/sandbox-agent.yaml
-kubectl -n kagent wait sandboxagent/hello-substrate --for=condition=Ready --timeout=5m
+kubectl -n kagent wait agents.api.kagent.dev/hello-substrate --for=condition=Ready --timeout=5m
 ```
 
 ## agentpocctl
@@ -290,6 +290,9 @@ Gateway may reach (an ingress NetworkPolicy in namespace `llm`).
 
 **Models only through Agent Gateway.** Agents never talk to a model directly:
 
+- kagent 1.0 serves its API as `api.kagent.dev/v1alpha3` (Agent, Harness, ModelConfig);
+  the script asks the cluster which group it serves and falls back to the pre-1.0
+  `kagent.dev/v1alpha2` only if that is what is installed.
 - kagent is installed with a placeholder key. `ModelConfig kagent/agentgateway-model` and the
   built-in `default-model-config` point at
   `http://agentgateway-proxy.agentgateway-system.svc.cluster.local/v1`. Any other ModelConfig
@@ -323,11 +326,12 @@ in namespace `telemetry`. Jaeger rather than Tempo + Grafana because it's one sm
 multi-arch pod with its own UI, it takes OTLP natively, and it's what kagent's tracing docs
 use. If you later want metrics and logs in Grafana, point the collector's exporter at Tempo.
 
-- kagent: `otel.exporter.otlp.endpoint=http://otel-collector.telemetry.svc.cluster.local:4318`,
-  `otel.exporter.otlp.protocol=http/protobuf`, `otel.traces.enabled=true`. kagent renders
-  these as `OTEL_*` variables into every agent runtime, Substrate sandboxes included, with
-  `tracecontext` propagation. OTLP/HTTP is used because Substrate's egress gateway matches
-  plain HTTP by Host.
+- kagent 1.0: `config.telemetry.traces` (controller) and
+  `config.runtimeDefaults.telemetry.traces` (every agent runtime, Substrate sandboxes
+  included) set to `http://otel-collector.telemetry.svc.cluster.local:4318/v1/traces`,
+  `http/protobuf`. kagent adds a runtime's OTLP endpoint to its Substrate egress
+  destinations. OTLP/HTTP is used because Substrate's egress gateway matches plain HTTP by
+  Host.
 - Agent Gateway: an `AgentgatewayPolicy` on the `agentgateway-proxy` Gateway sends spans to
   the collector. The gateway continues an incoming `traceparent`, so its request and LLM
   (gen_ai) spans, with model and token counts, join the agent's trace.

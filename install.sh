@@ -1473,17 +1473,18 @@ EOF
   ok "Agent Gateway exports spans to otel-collector.${TEL_NS}:4317"
 }
 
-# kagent Helm values for tracing (kagent >= 1.0 uses SDK-spec OTEL settings; they are
-# rendered as OTEL_* env vars into every agent runtime, Substrate sandboxes included).
+# kagent Helm values for tracing. kagent 1.0: config.telemetry (controller) and
+# config.runtimeDefaults.telemetry (every agent runtime, Substrate sandboxes included).
+# HTTP endpoints include the signal path. kagent adds the runtime's OTLP endpoint to
+# its Substrate egress destinations itself.
 kagent_tracing_values() {
   cat <<EOF
-otel:
-  exporter:
-    otlp:
-      endpoint: ${OTEL_HTTP}
-      protocol: http/protobuf
-  traces:
-    enabled: true
+config:
+  telemetry:
+    traces: {endpoint: "${OTEL_HTTP}/v1/traces", protocol: http/protobuf}
+  runtimeDefaults:
+    telemetry:
+      traces: {endpoint: "${OTEL_HTTP}/v1/traces", protocol: http/protobuf}
 EOF
 }
 
@@ -1753,12 +1754,39 @@ install_kagent() {
   fi
 }
 
+# kagent 1.0 serves its API as api.kagent.dev/v1alpha3 (Agent + Harness + ModelConfig);
+# pre-1.0 releases served kagent.dev/v1alpha2. Ask the cluster which one it has.
+KAGENT_API=""
+kagent_api() {
+  if [ -z "$KAGENT_API" ]; then
+    local g v
+    for g in api.kagent.dev kagent.dev; do
+      v=$(kubectl api-resources --api-group="$g" --no-headers 2>/dev/null | awk '$NF=="ModelConfig"{print $(NF-2); exit}')
+      if [ -n "$v" ]; then KAGENT_API="$v"; break; fi
+    done
+    [ -n "$KAGENT_API" ] || KAGENT_API="api.kagent.dev/v1alpha3"   # what kagent 1.0.x installs
+  fi
+  echo "$KAGENT_API"
+}
+# Fully qualified resource name, so the legacy kagent.dev kinds of the same name never match.
+kres() { local api; api=$(kagent_api); echo "$1.${api%%/*}"; }
+have_kagent_api() {
+  kubectl api-resources --api-group=api.kagent.dev --no-headers 2>/dev/null | grep -q ' ModelConfig$' \
+    || kubectl api-resources --api-group=kagent.dev --no-headers 2>/dev/null | grep -q ' ModelConfig$'
+}
+
 configure_kagent_model() {
   log "kagent ModelConfigs -> Agent Gateway ${AGW_URL} (${PROVIDER}: ${MODEL})"
+  if ! $DRY_RUN; then
+    local i
+    for i in $(seq 1 30); do have_kagent_api && break; sleep 2; done
+    have_kagent_api || die "kagent's ModelConfig CRD isn't served yet (kubectl api-resources | grep -i modelconfig); rerun once kagent is up"
+  fi
+  local mc; mc=$(kres modelconfigs)
   kubectl create secret generic agentgateway-client-key -n "$KAGENT_NS" --from-literal=API_KEY="$GATEWAY_CLIENT_KEY" \
     --dry-run=client -o yaml | kapply >/dev/null
   kapply <<EOF
-apiVersion: kagent.dev/v1alpha2
+apiVersion: $(kagent_api)
 kind: ModelConfig
 metadata:
   name: agentgateway-model
@@ -1775,14 +1803,14 @@ EOF
   # Point the built-in default at the gateway too, so bundled and new agents never call a
   # provider directly. A later 'kagent install' / helm upgrade resets it: rerun this script.
   if $DRY_RUN; then echo "  [dry-run] patch modelconfig/default-model-config -> ${AGW_URL}"
-  elif kubectl -n "$KAGENT_NS" get modelconfig default-model-config >/dev/null 2>&1; then
-    kubectl -n "$KAGENT_NS" patch modelconfig default-model-config --type merge -p \
+  elif kubectl -n "$KAGENT_NS" get "$mc" default-model-config >/dev/null 2>&1; then
+    kubectl -n "$KAGENT_NS" patch "$mc" default-model-config --type merge -p \
       "{\"spec\":{\"provider\":\"OpenAI\",\"model\":\"${MODEL}\",\"apiKeySecret\":\"agentgateway-client-key\",\"apiKeySecretKey\":\"API_KEY\",\"openAI\":{\"baseUrl\":\"${AGW_URL}\"}}}" >/dev/null
     ok "default-model-config -> Agent Gateway"
   fi
   # Report (don't change) any other ModelConfig that bypasses the gateway.
   if ! $DRY_RUN; then
-    kubectl get modelconfigs -A -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name}{" "}{.spec.provider}{" "}{.spec.openAI.baseUrl}{"\n"}{end}' 2>/dev/null \
+    kubectl get "$mc" -A -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name}{" "}{.spec.provider}{" "}{.spec.openAI.baseUrl}{"\n"}{end}' 2>/dev/null \
       | while read -r name prov url; do
           case "$url" in "$AGW_URL"*) ;; *) warn "ModelConfig ${name} (${prov}) does not use Agent Gateway${url:+ (${url})}";; esac
         done
@@ -2104,7 +2132,7 @@ EOF
 verify_model_path() {
   log "Model path checks (Agent Gateway must work; direct paths must be blocked)"
   local ns code body fails=0 host_ip
-  [ -n "$MODEL" ] || MODEL=$(kubectl -n "$KAGENT_NS" get modelconfig agentgateway-model -o jsonpath='{.spec.model}' 2>/dev/null || true)
+  [ -n "$MODEL" ] || MODEL=$(kubectl -n "$KAGENT_NS" get "$(kres modelconfigs)" agentgateway-model -o jsonpath='{.spec.model}' 2>/dev/null || true)
   body="{\\\"model\\\":\\\"${MODEL}\\\",\\\"max_tokens\\\":5,\\\"messages\\\":[{\\\"role\\\":\\\"user\\\",\\\"content\\\":\\\"Reply with OK\\\"}]}"
   host_ip=$(kubectl -n "$LLM_NS" get endpointslice llm-host -o jsonpath='{.endpoints[0].addresses[0]}' 2>/dev/null || true)
   local llm_port; llm_port=$(kubectl -n "$LLM_NS" get svc llm -o jsonpath='{.spec.ports[0].port}' 2>/dev/null || echo "$LLM_SVC_PORT")
@@ -2139,8 +2167,8 @@ verify_model_path() {
       fails=1
     else ok "no Substrate egress denials for agentgateway-proxy in the last 30m"; fi
   fi
-  if kubectl get sandboxagents -A >/dev/null 2>&1; then
-    kubectl get sandboxagents -A 2>/dev/null | sed 's/^/  · /'
+  if kubectl get agents.api.kagent.dev -A >/dev/null 2>&1; then
+    kubectl get agents.api.kagent.dev -A 2>/dev/null | sed 's/^/  · /'
   fi
   if kubectl -n "$TEL_NS" get svc jaeger >/dev/null 2>&1; then verify_traces || fails=1; fi
   [ "$fails" -eq 0 ] && ok "model traffic goes only through Agent Gateway"
@@ -2182,7 +2210,7 @@ summary() {
   kagent UI:      kubectl -n ${KAGENT_NS} port-forward svc/kagent-ui 8082:8080   ->  http://localhost:8082
 EOF
   $REGISTRY && echo "  Registry:       container image push --scheme http $(registry_prefix)/<image>   (or: agentpocctl push-image <image>)"
-  $AGENTGATEWAY && echo "  Model:          ${PROVIDER} ${MODEL} via ${AGW_URL} (ModelConfigs kagent/agentgateway-model, kagent/default-model-config)"
+  $AGENTGATEWAY && echo "  Model:          ${PROVIDER} ${MODEL} via ${AGW_URL} (ModelConfigs ${KAGENT_NS}/agentgateway-model, ${KAGENT_NS}/default-model-config)"
   if $TRACING; then case "$TRACING_BACKEND" in
     jaeger) echo "  Traces:         kubectl -n ${TEL_NS} port-forward svc/jaeger 16686   ->  http://localhost:16686";;
     tempo)  echo "  Traces:         kubectl -n ${TEL_NS} port-forward svc/grafana 3000:80   ->  http://localhost:3000 (Explore -> Tempo)";;
@@ -2199,7 +2227,7 @@ EOF
 
   Try a sandboxed agent:
     kubectl apply -f examples/sandbox-agent.yaml
-    kubectl -n ${KAGENT_NS} wait sandboxagent/hello-substrate --for=condition=Ready --timeout=5m
+    kubectl -n ${KAGENT_NS} wait agents.api.kagent.dev/hello-substrate --for=condition=Ready --timeout=5m
 EOF
 }
 
@@ -2240,7 +2268,7 @@ main() {
   esac
   $AGENTGATEWAY && install_agentgateway
   if $INSTALL_KAGENT; then install_kagent; fi
-  if $INSTALL_KAGENT || kubectl get crd modelconfigs.kagent.dev >/dev/null 2>&1; then configure_kagent_model; fi
+  if $INSTALL_KAGENT || have_kagent_api; then configure_kagent_model; fi
   apply_egress_lockdown
   run_addons
   if $INSTALL_KAGENT && ! $DRY_RUN; then
