@@ -14,7 +14,7 @@ set -Eeuo pipefail
 # ----------------------------- pinned versions -------------------------------
 # Override any of these through the environment, e.g. KAGENT_VERSION=1.0.2 ./install.sh
 # Checked against upstream docs on 2026-12-05.
-INSTALLER_REV="2026-12-06.7"   # bumped on every change; printed at start and by 'agentpocctl version'
+INSTALLER_REV="2026-12-06.8"   # bumped on every change; printed at start and by 'agentpocctl version'
 : "${KAGENT_VERSION:=1.0.1}"                 # kagent CLI + charts (kagent.dev/docs/kagent/latest/setup/installation)
 : "${NODE_IMAGE:=docker.io/kindest/node:v1.37.0}" # `container cluster` defaults to v1.35.x; kagent 1.0 / Substrate 1.0 need 1.37+
 : "${MIN_CONTAINER_VERSION:=1.7.1}"          # apple/container with the `container cluster` command (renamed from `k8s`)
@@ -81,6 +81,9 @@ TRACING=false              # OTel Collector + a trace backend; kagent, sandbox r
 TRACING_BACKEND="jaeger"   # jaeger | tempo (Tempo + Grafana) | otlp (your own OTLP endpoint)
 OTLP_ENDPOINT=""           # otlp: where the collector exports, e.g. http://collector.example:4317
 COLLECTOR_CONFIG_FILE=""   # replace the generated OTel Collector config entirely
+EXTRA_PROVIDERS=""         # hosted providers added next to the main model: anthropic and/or openai
+ANTHROPIC_MODEL="claude-sonnet-5-5"   # model for the extra anthropic ModelConfig
+OPENAI_MODEL="gpt-5.4-nano"           # model for the extra openai ModelConfig
 GATEWAY_BACKEND_FILE=""    # your own AgentgatewayBackend named "models" (any provider agentgateway supports)
 ADDONS=""                  # extra manifests / scripts applied after install (files or directories)
 RENDER_DIR=""              # also write every generated manifest here (GitOps / review)
@@ -132,7 +135,7 @@ CNI CNI_MANIFEST SHARED_IMAGE_STORE REGISTRY_MODE REGISTRY_URL REGISTRY_PORT
 INSTALL_KAGENT KAGENT_VERSION PROVIDER MODEL LLM LLM_MODEL LLM_URL LLM_HOST_IP LLM_PVC_SIZE
 STORAGE_CLASS STORAGE STORAGE_DEFAULT BLOCK_CLASS FILE_CLASS NFS_SERVER NFS_SHARE NFS_HOST_PATH NFS_MOUNT_OPTIONS
 NFS_CONTROLLER_REPLICAS VALUES_CSI_NFS HOSTPATH_CSI_VERSION SNAPSHOTTER_VERSION CSI_NFS_CHART_VERSION
-GATEWAY_BACKEND_FILE EGRESS_LOCKDOWN LOCKDOWN_NAMESPACES TRACING TRACING_BACKEND OTLP_ENDPOINT COLLECTOR_CONFIG_FILE
+GATEWAY_BACKEND_FILE EXTRA_PROVIDERS ANTHROPIC_MODEL OPENAI_MODEL EGRESS_LOCKDOWN LOCKDOWN_NAMESPACES TRACING TRACING_BACKEND OTLP_ENDPOINT COLLECTOR_CONFIG_FILE
 CERT_MANAGER TRUST_MANAGER PKI ADDONS RENDER_DIR
 WORKERPOOL_REPLICAS GATEWAY_REPLICAS COLLECTOR_REPLICAS OLLAMA_REPLICAS OLLAMA_CPU OLLAMA_MEMORY
 OLLAMA_CPU_LIMIT OLLAMA_MEMORY_LIMIT COLLECTOR_CPU COLLECTOR_MEMORY COLLECTOR_MEMORY_LIMIT JAEGER_MEMORY_LIMIT
@@ -275,6 +278,11 @@ STORAGE
 GATEWAY / CERTS / PKI
   Agent Gateway is always installed with kagent or --llm: every ModelConfig points at
   it, and it is the only path from the cluster to a model.
+  --add-provider P[=MODEL] also offer a hosted model next to the main one (repeatable):
+                           anthropic (ANTHROPIC_API_KEY, default claude-sonnet-5-5) or
+                           openai (OPENAI_API_KEY, default gpt-5.4-nano). Adds backend P,
+                           route /P on Agent Gateway and ModelConfig kagent/P, which agents
+                           pick by name. The key is stored only in agentgateway-system.
   --gateway-backend FILE   your own AgentgatewayBackend named "models" in
                            agentgateway-system (any provider agentgateway supports:
                            Bedrock, Vertex, Azure OpenAI, ...); needs --model
@@ -412,6 +420,11 @@ parse_args() {
       --cni-manifest) CNI_MANIFEST="$2"; shift;;
       --llm-url) LLM_URL="$2"; shift;;
       --gateway-backend) GATEWAY_BACKEND_FILE="$2"; shift;;
+      --add-provider)
+        case "${2%%=*}" in anthropic|openai) ;; *) die "--add-provider: anthropic or openai";; esac
+        EXTRA_PROVIDERS="${EXTRA_PROVIDERS:+$EXTRA_PROVIDERS }${2%%=*}"
+        case "$2" in anthropic=*) ANTHROPIC_MODEL="${2#*=}";; openai=*) OPENAI_MODEL="${2#*=}";; esac
+        shift;;
       --tracing-backend) TRACING=true; TRACING_BACKEND="$2"; shift;;
       --otlp-endpoint) OTLP_ENDPOINT="$2"; shift;;
       --collector-config) COLLECTOR_CONFIG_FILE="$2"; shift;;
@@ -1863,11 +1876,91 @@ EOF
   fi
   # Report (don't change) any other ModelConfig that bypasses the gateway.
   if ! $DRY_RUN; then
-    kubectl get "$mc" -A -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name}{" "}{.spec.provider}{" "}{.spec.openAI.baseUrl}{"\n"}{end}' 2>/dev/null \
+    kubectl get "$mc" -A -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name}{" "}{.spec.provider}{" "}{.spec.openAI.baseUrl}{.spec.anthropic.baseUrl}{"\n"}{end}' 2>/dev/null \
       | while read -r name prov url; do
-          case "$url" in "$AGW_URL"*) ;; *) warn "ModelConfig ${name} (${prov}) does not use Agent Gateway${url:+ (${url})}";; esac
+          case "$url" in "${AGW_URL%/v1}"*) ;; *) warn "ModelConfig ${name} (${prov}) does not use Agent Gateway${url:+ (${url})}";; esac
         done
   fi
+}
+
+
+# Extra hosted providers next to the main model, each on its own gateway path, so one
+# cluster can offer e.g. local qwen3 (ModelConfig agentgateway-model) and Claude
+# (ModelConfig anthropic). agentgateway rewrites a custom path to the provider's native
+# endpoint: /anthropic -> Anthropic Messages, /openai -> OpenAI Chat Completions.
+# The provider key lives only in agentgateway-system; kagent gets a placeholder.
+add_extra_providers() {
+  [ -n "$EXTRA_PROVIDERS" ] || return 0
+  local p keyvar key model secret kprov cfg mc
+  for p in $EXTRA_PROVIDERS; do
+    case "$p" in
+      anthropic) keyvar=ANTHROPIC_API_KEY; key="${ANTHROPIC_API_KEY:-}"; model="$ANTHROPIC_MODEL"; kprov=Anthropic; cfg=anthropic;;
+      openai)    keyvar=OPENAI_API_KEY;    key="${OPENAI_API_KEY:-}";    model="$OPENAI_MODEL";    kprov=OpenAI;    cfg=openAI;;
+    esac
+    log "Extra provider ${p}: ${model} via ${AGW_URL%/v1}/${p}"
+    [ -n "$key" ] || die "export ${keyvar} first (it is stored only in ${AGW_NS})"
+    secret="${p}-secret"
+    if $DRY_RUN; then echo "  [dry-run] secret ${AGW_NS}/${secret} (Authorization: \$${keyvar})"
+    else
+      kubectl create secret generic "$secret" -n "$AGW_NS" --from-literal=Authorization="$key" \
+        --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+    fi
+    kapply >/dev/null <<EOF
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayBackend
+metadata:
+  name: ${p}
+  namespace: ${AGW_NS}
+  labels: {app.kubernetes.io/part-of: kagent-local}
+spec:
+  ai:
+    provider:
+      ${p}:
+        model: "${model}"
+  policies:
+    auth:
+      secretRef:
+        name: ${secret}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: ${p}
+  namespace: ${AGW_NS}
+  labels: {app.kubernetes.io/part-of: kagent-local}
+spec:
+  parentRefs:
+  - name: agentgateway-proxy
+    namespace: ${AGW_NS}
+  rules:
+  - matches:
+    - path: {type: PathPrefix, value: /${p}}
+    backendRefs:
+    - name: ${p}
+      namespace: ${AGW_NS}
+      group: agentgateway.dev
+      kind: AgentgatewayBackend
+EOF
+    ok "gateway: backend + route /${p} -> ${p} ${model}"
+    if $INSTALL_KAGENT || have_kagent_api || $DRY_RUN; then
+      kapply >/dev/null <<EOF
+apiVersion: $(kagent_api)
+kind: ModelConfig
+metadata:
+  name: ${p}
+  namespace: ${KAGENT_NS}
+  labels: {app.kubernetes.io/part-of: kagent-local}
+spec:
+  provider: ${kprov}
+  model: "${model}"
+  apiKeySecret: agentgateway-client-key   # placeholder; the gateway injects the real key
+  apiKeySecretKey: API_KEY
+  ${cfg}:
+    baseUrl: "${AGW_URL%/v1}/${p}"
+EOF
+      ok "ModelConfig ${KAGENT_NS}/${p} (${kprov} ${model}) -> Agent Gateway"
+    fi
+  done
 }
 
 # ----------------------------- add-ons ---------------------------------------
@@ -2326,6 +2419,7 @@ main() {
   $AGENTGATEWAY && install_agentgateway
   if $INSTALL_KAGENT; then install_kagent; fi
   if $INSTALL_KAGENT || have_kagent_api; then configure_kagent_model; fi
+  if $AGENTGATEWAY; then add_extra_providers; fi
   apply_egress_lockdown
   run_addons
   if $INSTALL_KAGENT && ! $DRY_RUN; then

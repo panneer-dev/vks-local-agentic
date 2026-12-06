@@ -197,6 +197,7 @@ class name. Its limits:
 | | `--llm-host-ip IP` | Override how the cluster reaches the Mac (auto-detected). |
 | Gateway | *(always)* | Installed with kagent or `--llm`: Gateway API CRDs, agentgateway, a `Gateway`, and one `AgentgatewayBackend` + `HTTPRoute` (`/v1`) to the chosen model. |
 | | `--model NAME` | Hosted model for `openai`/`anthropic` (defaults `gpt-5.4-nano`, `claude-sonnet-5-5`). |
+| | `--add-provider anthropic\|openai[=MODEL]` | Repeatable. Adds a hosted provider next to the default model: key Secret in `agentgateway-system` (from `ANTHROPIC_API_KEY`/`OPENAI_API_KEY`), backend + route `/<provider>`, and ModelConfig `kagent/<provider>` pointing at the gateway. kagent never holds the real key. |
 | | `--egress-lockdown on\|off` | `on` (default): NetworkPolicies so kagent and Substrate pods can't reach Ollama or the internet directly. |
 | Tracing | `--tracing`, `--tracing-backend jaeger\|tempo\|otlp` | OTel Collector + backend; kagent runtimes (sandboxes included) and Agent Gateway export spans. |
 | Certs | `--cert-manager`, `--trust-manager` | Install cert-manager (and trust-manager). |
