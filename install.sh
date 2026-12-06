@@ -14,7 +14,7 @@ set -Eeuo pipefail
 # ----------------------------- pinned versions -------------------------------
 # Override any of these through the environment, e.g. KAGENT_VERSION=1.0.2 ./install.sh
 # Checked against upstream docs on 2026-12-05.
-INSTALLER_REV="2026-12-06.9"   # bumped on every change; printed at start and by 'agentpocctl version'
+INSTALLER_REV="2026-12-06.10"   # bumped on every change; printed at start and by 'agentpocctl version'
 : "${KAGENT_VERSION:=1.0.1}"                 # kagent CLI + charts (kagent.dev/docs/kagent/latest/setup/installation)
 : "${NODE_IMAGE:=docker.io/kindest/node:v1.37.0}" # `container cluster` defaults to v1.35.x; kagent 1.0 / Substrate 1.0 need 1.37+
 : "${MIN_CONTAINER_VERSION:=1.7.1}"          # apple/container with the `container cluster` command (renamed from `k8s`)
@@ -133,6 +133,7 @@ AGW_NS="agentgateway-system"
 KAGENT_NS="kagent"
 TEL_NS="telemetry"
 OTEL_HTTP="http://otel-collector.telemetry.svc.cluster.local:4318"   # OTLP/HTTP: plain HTTP/1.1, which Substrate's egress gateway can match by Host
+PROVIDER_WHY=""
 GATEWAY_CLIENT_KEY="via-agentgateway" # placeholder kagent sends to the gateway; real provider keys live only in the gateway
 DEFAULT_OPENAI_MODEL="gpt-5.4-nano"
 DEFAULT_ANTHROPIC_MODEL="claude-sonnet-5-5"
@@ -528,7 +529,8 @@ parse_args() {
   if [ -n "$NFS_SERVER" ] && [ -z "$NFS_SHARE" ]; then die "--nfs-server needs --nfs-share PATH"; fi
   [ "$PKI" = "cert-manager" ] && { CERT_MANAGER=true; TRUST_MANAGER=true; }
   if [ "$PROVIDER" = "auto" ]; then
-    if [ "$LLM" != "none" ]; then PROVIDER="local"; else PROVIDER="openai"; fi
+    if [ "$LLM" != "none" ]; then PROVIDER="local"; PROVIDER_WHY="--llm ${LLM}"
+    else PROVIDER="openai"; PROVIDER_WHY="no --llm given, so the hosted default; use --llm host|cluster for a local model"; fi
   fi
   case "$PROVIDER" in local|openai|anthropic) ;; *) die "--provider must be auto|local|openai|anthropic";; esac
   if [ "$PROVIDER" = "local" ] && [ "$LLM" = "none" ]; then
@@ -1791,8 +1793,59 @@ ensure_kagent_cli() {
   ok "kagent CLI $(kagent version 2>/dev/null | head -1 || echo "v$want")"
 }
 
+# Helm releases that are not "deployed", as "namespace/name status" lines.
+helm_unhealthy_releases() {
+  have helm || return 0
+  helm list -A -a -o json 2>/dev/null | tr '{' '\n' \
+    | sed -n 's/.*"name":"\([^"]*\)","namespace":"\([^"]*\)".*"status":"\([^"]*\)".*/\2\/\1 \3/p' \
+    | awk '$2 != "deployed"'
+}
+
+# A release left in pending-* by an interrupted run blocks every later helm upgrade
+# ("another operation is in progress"). Roll it back to its last deployed revision.
+recover_pending_helm() {
+  local line rel ns name st
+  while read -r line; do
+    [ -n "$line" ] || continue
+    rel=${line% *}; st=${line#* }; ns=${rel%%/*}; name=${rel#*/}
+    case "$st" in
+      pending-*)
+        if helm history "$name" -n "$ns" --max 20 2>/dev/null | grep -q 'deployed\|superseded'; then
+          warn "Helm release ${rel} is stuck in ${st} (an earlier run was interrupted); rolling it back"
+          run helm rollback "$name" -n "$ns" --wait --timeout 5m >/dev/null || warn "rollback of ${rel} failed"
+        else
+          warn "Helm release ${rel} is stuck in ${st} and has no good revision; remove it with: helm uninstall ${name} -n ${ns}"
+        fi;;
+    esac
+  done <<EOF
+$(helm_unhealthy_releases)
+EOF
+}
+
+# kagent hides helm's output (it may contain the API key). helm history's DESCRIPTION
+# column carries helm's error message without values, so show that instead.
+explain_kagent_failure() {
+  local line rel ns name
+  bad "kagent install failed; Helm's own error, from helm history (no values or keys shown):"
+  while read -r line; do
+    [ -n "$line" ] || continue
+    rel=${line% *}; ns=${rel%%/*}; name=${rel#*/}
+    printf '    %s (%s)\n' "$rel" "${line#* }"
+    helm history "$name" -n "$ns" --max 3 2>/dev/null | sed 's/^/      /'
+  done <<EOF
+$(helm_unhealthy_releases)
+EOF
+  printf '    recent warnings:\n'
+  for ns in "$KAGENT_NS" ate-system; do
+    kubectl get events -n "$ns" --field-selector type=Warning --sort-by=.lastTimestamp 2>/dev/null \
+      | tail -n 8 | sed "s/^/      [$ns] /"
+  done
+  printf '    more: helm list -A -a; helm history <release> -n <ns>; kubectl get pods -n %s; kubectl get pods -n ate-system\n' "$KAGENT_NS"
+}
+
 install_kagent() {
   ensure_kagent_cli
+  $DRY_RUN || recover_pending_helm
   log "kagent ${KAGENT_VERSION} + Agent Substrate (via 'kagent install')"
   mkdir -p "$STATE_DIR"
   local cfg_flag="" cfg="$STATE_DIR/kagent-config.yaml" files=""
@@ -1814,7 +1867,9 @@ install_kagent() {
   # pointed at the gateway in configure_kagent_model.
   # shellcheck disable=SC2086
   if $DRY_RUN; then echo "  [dry-run] OPENAI_API_KEY=<placeholder> kagent $cfg_flag install"
-  else OPENAI_API_KEY="$GATEWAY_CLIENT_KEY" kagent $cfg_flag install; fi
+  elif ! OPENAI_API_KEY="$GATEWAY_CLIENT_KEY" kagent $cfg_flag install; then
+    explain_kagent_failure; die "kagent install failed (details above)"
+  fi
 
   if ! $DRY_RUN; then
     kubectl -n "$KAGENT_NS" rollout status deploy/kagent-controller --timeout=12m >/dev/null && ok "kagent-controller ready"
@@ -2609,6 +2664,7 @@ main() {
   if $CREATE_CLUSTER; then create_cluster
   else log "Using the current kubecontext: $(kubectl config current-context 2>/dev/null || echo '<none>')"; fi
 
+  log "Main model: provider ${PROVIDER}${MODEL:+, model ${MODEL}}${PROVIDER_WHY:+ (${PROVIDER_WHY})}"
   resolve_storage
   if [ "$CMD" = "preflight" ]; then
     if preflight; then ok "cluster is ready for Agent Substrate"; else bad "cluster is not ready for Agent Substrate (see above)"; exit 1; fi
