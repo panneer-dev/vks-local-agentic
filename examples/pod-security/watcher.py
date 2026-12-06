@@ -35,7 +35,8 @@ from datetime import datetime, timezone
 E = os.environ.get
 AGENT = E("AGENT_NAME", "pod-security-inspector")
 AGENT_NS = E("KAGENT_NS", "kagent")
-A2A_URL = E("A2A_URL", f"http://kagent-controller.{AGENT_NS}.svc.cluster.local:8083/api/a2a/{AGENT_NS}/{AGENT}/")
+# kagent 1.0 A2A endpoint: POST /agents/{namespace}/{name}, JSON-RPC SendMessage, A2A-Version: 1.0
+A2A_URL = E("A2A_URL", f"http://kagent-controller.{AGENT_NS}.svc.cluster.local:8083/agents/{AGENT_NS}/{AGENT}")
 NAMESPACES = [n.strip() for n in E("SCAN_NAMESPACES", "*").split(",") if n.strip()]
 EXCLUDE = {n.strip() for n in E("EXCLUDE_NAMESPACES", "").split(",") if n.strip()}
 EXPECTED = [n.strip() for n in E("EXPECTED_INFRA", "").split(",") if n.strip()]
@@ -297,39 +298,55 @@ def task_text(batch):
             "\nEnd with the VERDICT lines, one per pod listed above.")
 
 
-def extract_text(obj):
-    """Collect the agent's text from an A2A message/send result (Task or Message)."""
-    out = []
+def _parts_text(parts):
+    return [p["text"] for p in parts or [] if isinstance(p, dict) and isinstance(p.get("text"), str)]
 
-    def walk(o):
-        if isinstance(o, dict):
-            if o.get("kind") == "text" and isinstance(o.get("text"), str):
-                out.append(o["text"])
-                return
-            for k, v in o.items():
-                if k in ("history",):          # skip the echoed request
-                    continue
-                walk(v)
-        elif isinstance(o, list):
-            for v in o:
-                walk(v)
-    walk(obj.get("result", obj))
+
+def extract_text(result):
+    """The agent's reply from a SendMessage/GetTask result: task artifacts, else a message."""
+    task = result.get("task", result) if isinstance(result, dict) else {}
+    out = []
+    for art in task.get("artifacts") or []:
+        out += _parts_text(art.get("parts"))
+    if not out and isinstance(result, dict) and isinstance(result.get("message"), dict):
+        out = _parts_text(result["message"].get("parts"))
+    if not out:
+        out = _parts_text(((task.get("status") or {}).get("message") or {}).get("parts"))
     return "\n".join(out)
 
 
-def ask_agent(text):
-    mid = f"live-{HOST}-{int(time.time() * 1000)}"
-    body = {"jsonrpc": "2.0", "id": mid, "method": "message/send",
-            "params": {"configuration": {"blocking": True},
-                       "message": {"role": "user", "messageId": mid, "kind": "message",
-                                   "parts": [{"kind": "text", "text": text}]}}}
+TERMINAL = {"TASK_STATE_COMPLETED", "TASK_STATE_FAILED", "TASK_STATE_CANCELED", "TASK_STATE_REJECTED",
+            "TASK_STATE_INPUT_REQUIRED", "TASK_STATE_AUTH_REQUIRED"}
+
+
+def a2a(method, params, timeout):
+    rid = f"{method}-{HOST}-{int(time.time() * 1000)}"
+    body = {"jsonrpc": "2.0", "id": rid, "method": method, "params": params}
     req = urllib.request.Request(A2A_URL, data=json.dumps(body).encode(), method="POST",
-                                 headers={"Content-Type": "application/json", "Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=A2A_TIMEOUT) as resp:
+                                 headers={"Content-Type": "application/json", "Accept": "application/json",
+                                          "A2A-Version": "1.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
         res = json.loads(resp.read() or b"{}")
     if "error" in res:
-        raise RuntimeError(f"A2A error: {res['error']}")
-    return extract_text(res)
+        raise RuntimeError(f"A2A {method} error: {res['error']}")
+    return res.get("result") or {}
+
+
+def ask_agent(text):
+    """SendMessage blocks until the turn ends; poll GetTask if a server returns early."""
+    deadline = time.monotonic() + A2A_TIMEOUT
+    mid = f"msg-{HOST}-{int(time.time() * 1000)}"
+    result = a2a("SendMessage", {"message": {"messageId": mid, "role": "ROLE_USER", "parts": [{"text": text}]}},
+                 A2A_TIMEOUT)
+    task = result.get("task") if isinstance(result.get("task"), dict) else None
+    while task and (task.get("status") or {}).get("state") not in TERMINAL and time.monotonic() < deadline:
+        time.sleep(5)
+        task = a2a("GetTask", {"id": task.get("id")}, 60)
+        result = {"task": task}
+    state = ((task or {}).get("status") or {}).get("state")
+    if task and state != "TASK_STATE_COMPLETED":
+        log("agent task did not complete", state=state)
+    return extract_text(result)
 
 
 # ---------------------------------------------------------------- outputs
@@ -358,11 +375,11 @@ def emit_event(pod, severity, detail, cached=False):
         log("event failed", pod=f"{md['namespace']}/{md['name']}", error=str(e))
 
 
-def store_report(batch, text, parsed):
+def store_report(batch, text, parsed, prefix=None):
     if REPORT_STORE != "configmap":
         return
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    prefix = f"shard{SHARD}-"
+    prefix = prefix or f"shard{SHARD}-"
     summary = {"time": ts, "pods": [pk for pk, _ in batch],
                "verdicts": {pk: {"severity": s, "detail": d} for pk, (s, d) in parsed.items()}}
     try:
@@ -444,6 +461,15 @@ def batcher():
             time.sleep(30)
 
 
+def once(task):
+    """One full scan (scheduled CronJob): ask, print, store under 'scheduled-'."""
+    log("scheduled scan", agent=A2A_URL)
+    text = ask_agent(task)
+    print(f"----- {AGENT} scheduled report -----\n{text}\n-----", flush=True)
+    store_report([], text, parse_verdicts(text), prefix="scheduled-")
+    return 0 if text else 1
+
+
 def main():
     scopes = ["*"] if NAMESPACES == ["*"] else [n for n in NAMESPACES if in_scope(n)]
     log("starting", agent=A2A_URL, scopes=scopes, shards=SHARDS, trigger=TRIGGER, debounce_s=DEBOUNCE,
@@ -457,6 +483,8 @@ def main():
 
 if __name__ == "__main__":
     try:
+        if len(sys.argv) > 2 and sys.argv[1] == "--once":
+            sys.exit(once(sys.argv[2]))
         main()
     except KeyboardInterrupt:
         sys.exit(0)

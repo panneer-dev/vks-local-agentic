@@ -108,7 +108,7 @@ agentpocctl [--config FILE] [--profile NAME] [--context CTX] <command> [args]
 
 ## Example: pod security inspector
 
-[`examples/pod-security/`](examples/pod-security/) deploys a read-only SandboxAgent that
+[`examples/pod-security/`](examples/pod-security/) deploys a read-only kagent Agent (Agent Substrate) that
 finds pods trying to gain elevated host access (privileged, host namespaces, hostPath,
 runtime sockets, dangerous capabilities, root), plus a harmless offender for it to catch.
 It scans live by default (a watcher sends new or changed pods to the agent and records
