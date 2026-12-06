@@ -14,6 +14,7 @@ set -Eeuo pipefail
 # ----------------------------- pinned versions -------------------------------
 # Override any of these through the environment, e.g. KAGENT_VERSION=1.0.2 ./install.sh
 # Checked against upstream docs on 2026-12-05.
+INSTALLER_REV="2026-12-06.4"   # bumped on every change; printed at start and by 'agentpocctl version'
 : "${KAGENT_VERSION:=1.0.1}"                 # kagent CLI + charts (kagent.dev/docs/kagent/latest/setup/installation)
 : "${NODE_IMAGE:=docker.io/kindest/node:v1.37.0}" # `container cluster` defaults to v1.35.x; kagent 1.0 / Substrate 1.0 need 1.37+
 : "${MIN_CONTAINER_VERSION:=1.7.1}"          # apple/container with the `container cluster` command (renamed from `k8s`)
@@ -666,6 +667,7 @@ probe() { # probe <namespace> <sh -c command>
 
 # ----------------------------- prerequisites ---------------------------------
 check_host() {
+  log "install.sh ${INSTALLER_REV}$(git -C "$SCRIPT_DIR" rev-parse --short HEAD 2>/dev/null | sed 's/^/ (git /; s/$/)/')"
   log "Checking host tools"
   if [ "$(uname -s)" = "Darwin" ]; then
     if [ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" = "1" ]; then
@@ -1764,7 +1766,10 @@ kagent_api() {
       v=$(kubectl api-resources --api-group="$g" --no-headers 2>/dev/null | awk '$NF=="ModelConfig"{print $(NF-2); exit}')
       if [ -n "$v" ]; then KAGENT_API="$v"; break; fi
     done
-    [ -n "$KAGENT_API" ] || KAGENT_API="api.kagent.dev/v1alpha3"   # what kagent 1.0.x installs
+    if [ -z "$KAGENT_API" ]; then
+      $DRY_RUN || die "no kagent ModelConfig API is served (looked in api.kagent.dev and kagent.dev): kubectl api-resources | grep -i modelconfig"
+      KAGENT_API="api.kagent.dev/v1alpha3"   # dry run: what kagent 1.0.x installs
+    fi
   fi
   echo "$KAGENT_API"
 }
@@ -1776,7 +1781,7 @@ have_kagent_api() {
 }
 
 configure_kagent_model() {
-  log "kagent ModelConfigs -> Agent Gateway ${AGW_URL} (${PROVIDER}: ${MODEL})"
+  log "kagent ModelConfigs -> Agent Gateway ${AGW_URL} (${PROVIDER}: ${MODEL}, API $(kagent_api))"
   if ! $DRY_RUN; then
     local i
     for i in $(seq 1 30); do have_kagent_api && break; sleep 2; done
