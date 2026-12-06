@@ -1,4 +1,5 @@
-# Smallest end-to-end test of the install: a kagent 1.0 Agent with no tools, on the
+# Smallest end-to-end test of the install (also shows up in the kagent UI to chat with):
+# a kagent 1.0 Agent with three read-only Kubernetes tools, on the
 # kagent-default Harness (an Agent Substrate gVisor actor), using the ModelConfig that
 # install.sh points at Agent Gateway. Every model call goes agent -> Substrate egress ->
 # Agent Gateway -> LLM, so one question exercises the whole path (and one trace shows it).
@@ -17,4 +18,10 @@ spec:
       modelConfig:
         name: agentgateway-model
       systemPrompt: |
-        You are a test agent. Answer in one short sentence.
+        You are a helpful Kubernetes assistant. Keep answers short.
+      tools:
+      - mcp:
+          server:
+            kind: RemoteMCPServer
+            name: kagent-tool-server
+          tools: [k8s_get_resources, k8s_describe_resource, k8s_get_events]
