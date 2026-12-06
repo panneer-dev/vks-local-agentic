@@ -13,9 +13,9 @@ scans, or add an admission policy that warns about or blocks risky pods before t
 
 ```
  new/changed pod ─> watcher (read-only watch, prefilter, dedupe, batch, rate limit)
-                       │ A2A message/send                    └─> Events on the pod + report ConfigMap
+                       │ A2A SendMessage                     └─> Events on the pod + report ConfigMap
                        ▼
- you ── kagent invoke / UI ──> SandboxAgent pod-security-inspector   (gVisor actor, Agent Substrate)
+ you ── deploy.sh scan / UI ──> Agent pod-security-inspector   (Harness kagent-default: gVisor actor, Agent Substrate)
                                   │                         │
                     MCP (read-only tools)              OpenAI-compatible /v1
                                   │                         │
@@ -82,7 +82,7 @@ re-checks running risky pods once (`WATCH_INITIAL=none` skips them).
   objects (plus nodes and admission policies with the cluster-wide role). With
   `RBAC_SCOPE=namespaced` it gets a Role in each scanned namespace and nothing else. No Secrets, ConfigMaps,
   `pods/exec`, `pods/log` or write verbs. The agent lists only four read tools.
-- **No credentials in the sandbox.** The SandboxAgent holds no Kubernetes token; the
+- **No credentials in the sandbox.** The Agent's runtime holds no Kubernetes token; the
   tools server does the API calls.
 - **Models only through Agent Gateway.** By default the agent gets its own ModelConfig,
   `pod-security-inspector-model`, pinned to
@@ -96,8 +96,7 @@ re-checks running risky pods once (`WATCH_INITIAL=none` skips them).
   filesystem, all capabilities dropped, `RuntimeDefault` seccomp.
 - **arm64.** Every image is multi-arch, checked against the registry manifests on
   2026-12-05: `ghcr.io/kagent-dev/kagent/tools:0.3.2`, kagent 1.0.1 controller and Go ADK
-  (amd64 + arm64), `busybox:1.37`, `python:3.13.11-alpine3.22` for the live watcher and
-  `curlimages/curl:8.17.0` for scheduled scans.
+  (amd64 + arm64), `busybox:1.37`, `python:3.13.11-alpine3.22` for the live watcher and scheduled scans.
 
 ## Prerequisites
 
@@ -136,7 +135,9 @@ cd examples/pod-security
 With the repo's `agentpocctl`, the same actions are `agentpocctl example pod-security up`,
 and so on.
 
-`scan` port-forwards `svc/kagent-controller` and calls `kagent invoke`. You can also use
+`scan` port-forwards `svc/kagent-controller` and sends an A2A 1.0 `SendMessage` to
+`/agents/kagent/pod-security-inspector` (`jq`, which ships with recent macOS, prints just
+the text). You can also use
 the UI: `kubectl -n kagent port-forward svc/kagent-ui 8082:8080`, open
 http://localhost:8082 and pick **pod-security-inspector**.
 
@@ -172,7 +173,7 @@ environment variables for one run (`SCAN_MODE=live,scheduled ./deploy.sh up`), o
 | Scaling | `TOOLS_REPLICAS` | `1` | Tools server replicas, spread across nodes; a PodDisruptionBudget is added above 1 |
 | | `TOOLS_CPU_*`, `TOOLS_MEM_*` | 50m/96Mi to 500m/384Mi | Tools server requests and limits |
 | | `TOOLS_HPA`, `TOOLS_HPA_MAX`, `TOOLS_HPA_CPU` | `off`, 4, 70% | HorizontalPodAutoscaler on CPU (needs metrics-server) |
-| | `WORKER_POOL` | `kagent-default` | Agent Substrate WorkerPool for the sandbox; point it at a larger pool to run more sessions |
+| | `HARNESS` | `kagent-default` | kagent Harness that runs the agent (Substrate actor on WorkerPool `kagent-default`); point it at your own Harness on a bigger pool to run more sessions |
 | | `AGENT_NAME` | `pod-security-inspector` | Run several inspectors side by side, for example one per team with its own scope and policy |
 | Images | `TOOLS_IMAGE`, `SCAN_IMAGE`, `TOOLS_RUN_AS_USER` | pinned multi-arch tags, 65532 | Swap for a mirror or a newer release |
 
@@ -205,7 +206,7 @@ are excluded by default.
 
 The agent scales differently from the tools server. Each conversation runs in its own
 Substrate sandbox from the agent's worker pool, so more concurrent scans need a bigger
-`WORKER_POOL`. The tools server is a plain Deployment, scaled by `TOOLS_REPLICAS` or the HPA.
+worker pool behind `HARNESS`. The tools server is a plain Deployment, scaled by `TOOLS_REPLICAS` or the HPA.
 
 ## The demo offender
 
@@ -226,7 +227,7 @@ stays in `ContainerCreating`, and the agent still catches it, because it inspect
 
 ## Troubleshooting
 
-- **SandboxAgent not Ready:** `kubectl -n kagent describe sandboxagent/pod-security-inspector`
+- **Agent not Ready:** `kubectl -n kagent describe agents.api.kagent.dev/pod-security-inspector`
   and `kubectl -n ate-system get pods`. A worker in `exec format error` means an image
   without arm64; see the caveats in the root README.
 - **Agent can't reach tools or the gateway:** Substrate actors run under gVisor; check
@@ -235,22 +236,27 @@ stays in `ContainerCreating`, and the agent still catches it, because it inspect
   model your gateway route serves, and `/v1` must stay on the base URL.
 - **Tools pod CrashLoops:** if your kagent-tools version can't run as UID 65532, remove
   rerun with `TOOLS_RUN_AS_USER=` (empty) to use the image's own non-root user.
-- **Scheduled scan fails:** the CronJob posts A2A `message/send` to
-  `kagent-controller:8083/api/a2a/<namespace>/<agent>/`. Check the Job log with
-  `./deploy.sh report`, and override `KAGENT_A2A_URL` if your controller differs.
-- **CRD fields moved:** these follow kagent 1.0.x (`kagent.dev/v1alpha2`); compare with
-  `kubectl explain sandboxagent.spec` and `kubectl explain remotemcpserver.spec`.
+- **Live or scheduled scans fail:** the watcher and the CronJob send A2A 1.0 `SendMessage`
+  (header `A2A-Version: 1.0`) to `kagent-controller:8083/agents/<namespace>/<agent>`. Check
+  `./deploy.sh logs` or `./deploy.sh report`, and override `KAGENT_A2A_URL` if your
+  controller differs.
+- **CRD fields moved:** these follow kagent 1.0.1 (`api.kagent.dev/v1alpha3`: Agent with
+  `harnessRef` and `template.inline`, ModelConfig, RemoteMCPServer); compare with
+  `kubectl explain agents.api.kagent.dev.spec`. Use the qualified names
+  (`agents.api.kagent.dev`) with kubectl.
 
 ## Not tested here
 
-These manifests were written against the kagent 1.0.1 docs and the kagent-tools 0.3.2
-source. `./deploy.sh render` was checked for the default and with every option on, and
-the output parses as valid YAML. The watcher was run against a mock Kubernetes API and a
+The first version targeted the wrong kagent API (`kagent.dev/v1alpha2` SandboxAgent); a
+real Mac run showed kagent 1.0.1 serves only `api.kagent.dev/v1alpha3`. These manifests
+now follow the v1.0.1 CRDs and the kagent-tools 0.3.2 source. `./deploy.sh render` was
+checked for the default and with every option on: the Agent, ModelConfig and
+RemoteMCPServer validate against the v1.0.1 CRD schemas, and everything parses as YAML. The watcher was run against a mock Kubernetes API and a
 mock agent: batching, prefilter, expected-infra skip, status-only updates, replica dedupe,
 Events and the report ConfigMap behaved as described. The admission CEL was evaluated with
 cel-python against the demo pods: `node-debugger` and `log-shipper` fail the expected
-checks, and `well-behaved` passes. The CronJob's request body was checked with a task
-containing quotes. Nothing has run on a live cluster:
+checks, and `well-behaved` passes. Scheduled scans (`watcher.py --once`) and the A2A 1.0 `SendMessage` call were checked
+against the same mock. Nothing has run on a live cluster:
 the cloud sandbox couldn't start a local cluster (cgroup v1 host) or pull ghcr.io image
 layers. First run on your Mac is the real test.
 
@@ -259,6 +265,7 @@ layers. First run on your Mac is the real test.
 - kagent with Agent Substrate: https://kagent.dev/blog/deploy-kagent-with-agent-substrate
 - kagent BYO agentgateway (ModelConfig to the gateway): https://kagent.dev/docs/kagent/supported-providers/byo-agentgateway/
 - kagent API reference: https://kagent.dev/docs/kagent/resources/api-ref
-- `kagent invoke`: https://kagent.dev/docs/kagent/resources/cli/kagent-invoke/
+- kagent A2A (1.0): https://kagent.dev/docs/kagent/latest/examples/a2a-agents/
+- kagent v1.0.1 API types: https://github.com/kagent-dev/kagent/tree/v1.0.1/go/api/v1alpha3
 - kagent-tools (`--read-only`, k8s tool names): https://github.com/kagent-dev/tools
 - Pod Security Standards: https://kubernetes.io/docs/concepts/security/pod-security-standards/

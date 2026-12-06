@@ -298,7 +298,7 @@ spec:
   ports:
   - {name: http-mcp, port: 8084, targetPort: http-mcp}
 ---
-apiVersion: kagent.dev/v1alpha2
+apiVersion: api.kagent.dev/v1alpha3
 kind: RemoteMCPServer
 metadata:
   name: ${TOOLS}
@@ -354,7 +354,7 @@ current_model() {
   if [ -n "$MODEL" ]; then echo "$MODEL"; return; fi
   local m=""
   command -v kubectl >/dev/null 2>&1 && \
-    m="$(k -n "$KAGENT_NS" get modelconfig agentgateway-model -o jsonpath='{.spec.model}' 2>/dev/null || true)"
+    m="$(k -n "$KAGENT_NS" get modelconfigs.api.kagent.dev agentgateway-model -o jsonpath='{.spec.model}' 2>/dev/null || true)"
   echo "${m:-qwen3:8b}"
 }
 
@@ -363,7 +363,7 @@ render_model() {
   cat <<EOF
 ---
 # Model traffic goes only through Agent Gateway; provider keys stay in ${AGW_NS}.
-apiVersion: kagent.dev/v1alpha2
+apiVersion: api.kagent.dev/v1alpha3
 kind: ModelConfig
 metadata:
   name: $(model_config_name)
@@ -383,59 +383,44 @@ EOF
 render_agent() {
   cat <<EOF
 ---
-# Runs inside an Agent Substrate (gVisor) actor. Shape follows kagent 1.0.x
-# (kagent.dev/v1alpha2); compare with 'kubectl explain sandboxagent.spec'.
-apiVersion: kagent.dev/v1alpha2
-kind: SandboxAgent
+# kagent 1.0 Agent (api.kagent.dev/v1alpha3): the template says what it does, the Harness
+# how it runs. kagent-default runs it as an Agent Substrate (gVisor) actor. Access to the
+# model and the tools server it references is granted to the sandbox automatically.
+# Compare with 'kubectl explain agents.api.kagent.dev.spec' if the API moves on.
+apiVersion: api.kagent.dev/v1alpha3
+kind: Agent
 metadata:
   name: ${AGENT_NAME}
   namespace: ${KAGENT_NS}
   labels:
 $(labels '    ')
 spec:
-  type: Declarative
-  description: >-
-    Read-only security inspector that finds pods trying to gain elevated access to
-    their host (privileged, host namespaces, hostPath, dangerous capabilities, root).
-  declarative:
-    runtime: go
-    modelConfig: $(model_config_name)
-    systemMessage: |
-$(render_prompt | sed 's/^/      /;s/^ *$//')
-    a2aConfig:
-      skills:
-      - id: inspect-pods-for-host-escape
-        name: Inspect pods for host privilege escalation
-        description: >-
-          Inspects pods in scope for settings that grant elevated host access and
-          reports findings by severity with fixes.
-        tags: [security, kubernetes, pod-security]
-        examples:
-        - Inspect all pods in scope for attempts to gain elevated host access.
-        - Inspect the demo-offender namespace.
-    tools:
-    - type: McpServer
-      mcpServer:
-        name: ${TOOLS}
-        kind: RemoteMCPServer
-        apiGroup: kagent.dev
-        toolNames: [k8s_get_resources, k8s_get_resource_yaml, k8s_describe_resource, k8s_get_events]
-  substrate:
-    workerPoolRef:
-      name: ${WORKER_POOL}
+  harnessRef:
+    name: ${HARNESS}
+  template:
+    inline:
+      description: >-
+        Read-only security inspector that finds pods trying to gain elevated access to
+        their host (privileged, host namespaces, hostPath, dangerous capabilities, root).
+      modelConfig:
+        name: $(model_config_name)
+      systemPrompt: |
+$(render_prompt | sed 's/^/        /;s/^ *$//')
+      tools:
+      - mcp:
+          server:
+            kind: RemoteMCPServer
+            name: ${TOOLS}
+          tools: [k8s_get_resources, k8s_get_resource_yaml, k8s_describe_resource, k8s_get_events]
 EOF
 }
 
 render_cronjob() {
   has_mode scheduled || return 0
-  local task_json
-  task_json="$(printf '%s' "$SCAN_TASK" | sed 's/\\/\\\\/g;s/"/\\"/g')"
-  # it sits inside sh single quotes below: close, escape and reopen any single quote
-  task_json="$(printf '%s' "$task_json" | sed "s/'/'\\\\''/g")"
   cat <<EOF
 ---
-# Scheduled scan: asks the agent over A2A (JSON-RPC message/send) and writes the
-# answer to the Job log. Read it with ./deploy.sh report.
+# Scheduled scan: watcher.py --once asks the agent for a full scan over A2A, prints the
+# report to the Job log and stores it as scheduled-latest.md in the report ConfigMap.
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -462,39 +447,57 @@ $(labels '            ')
             app.kubernetes.io/name: ${AGENT_NAME}-scan
         spec:
           restartPolicy: Never
-          automountServiceAccountToken: false
+          serviceAccountName: ${AGENT_NAME}-watcher
           securityContext:
             runAsNonRoot: true
             runAsUser: 65532
+            runAsGroup: 65532
             seccompProfile: {type: RuntimeDefault}
           containers:
           - name: scan
-            image: ${SCAN_IMAGE}
-            command: [sh, -c]
-            args:
-            - |
-              id="scan-\$(date +%s)"
-              body='{"jsonrpc":"2.0","id":"'\$id'","method":"message/send","params":{"message":{"role":"user","messageId":"'\$id'","parts":[{"kind":"text","text":"${task_json}"}]}}}'
-              echo "== ${AGENT_NAME} scheduled scan \$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-              curl -sS --fail-with-body --max-time 840 -H 'Content-Type: application/json' \\
-                -d "\$body" "${KAGENT_A2A_URL}/${KAGENT_NS}/${AGENT_NAME}/"
+            image: ${WATCH_IMAGE}
+            command: [python3, -u, -I, /app/watcher.py, --once, "$(printf '%s' "$SCAN_TASK" | sed 's/\\/\\\\/g;s/"/\\"/g')"]
+            env:
+            - {name: PYTHONDONTWRITEBYTECODE, value: "1"}
+            - {name: AGENT_NAME, value: "${AGENT_NAME}"}
+            - {name: KAGENT_NS, value: "${KAGENT_NS}"}
+            - {name: A2A_URL, value: "${KAGENT_A2A_URL}/agents/${KAGENT_NS}/${AGENT_NAME}"}
+            - {name: WATCH_A2A_TIMEOUT, value: "840"}
+            - {name: REPORT_STORE, value: "${REPORT_STORE}"}
+            - {name: REPORT_CONFIGMAP, value: "${AGENT_NAME}-reports"}
             resources:
-              requests: {cpu: 10m, memory: 16Mi}
-              limits: {cpu: 100m, memory: 64Mi}
+              requests: {cpu: 10m, memory: 32Mi}
+              limits: {cpu: 100m, memory: 128Mi}
             securityContext:
               allowPrivilegeEscalation: false
               readOnlyRootFilesystem: true
               capabilities: {drop: [ALL]}
+            volumeMounts:
+            - {name: script, mountPath: /app, readOnly: true}
+          volumes:
+          - name: script
+            configMap: {name: ${AGENT_NAME}-watcher-script}
 EOF
 }
 
 # Live mode: a small read-only watcher (watcher.py, stdlib Python) that asks the agent
 # about new or changed pods, with prefilter, dedupe, debounce, batching and a rate limit.
-render_watcher() {
-  has_mode live || return 0
-  local W="${AGENT_NAME}-watcher" sum ns
-  sum="$(cksum < "$HERE/watcher.py" | awk '{print $1}')"
+# Shared by live and scheduled modes: the watcher identity, its script, the report store.
+render_watcher_common() {
+  has_mode live || has_mode scheduled || return 0
+  local W="${AGENT_NAME}-watcher"
   cat <<EOF
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ${W}-script
+  namespace: ${KAGENT_NS}
+  labels:
+$(labels '    ')
+data:
+  watcher.py: |
+$(sed 's/^/    /;s/^ *$//' "$HERE/watcher.py")
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -537,6 +540,12 @@ roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: ${W}-reports}
 subjects:
 - {kind: ServiceAccount, name: ${W}, namespace: ${KAGENT_NS}}
 EOF
+}
+
+render_watcher() {
+  has_mode live || return 0
+  local W="${AGENT_NAME}-watcher" sum ns
+  sum="$(cksum < "$HERE/watcher.py" | awk '{print $1}')"
   local wrules='- apiGroups: [""]
   resources: [pods]
   verbs: [get, list, watch]'
@@ -596,17 +605,6 @@ EOF
   cat <<EOF
 ---
 apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: ${W}-script
-  namespace: ${KAGENT_NS}
-  labels:
-$(labels '    ')
-data:
-  watcher.py: |
-$(sed 's/^/    /;s/^ *$//' "$HERE/watcher.py")
----
-apiVersion: v1
 kind: Service            # headless, required by the StatefulSet; nothing listens
 metadata:
   name: ${W}
@@ -654,7 +652,7 @@ $(labels '        ')
         - {name: PYTHONDONTWRITEBYTECODE, value: "1"}
         - {name: AGENT_NAME, value: "${AGENT_NAME}"}
         - {name: KAGENT_NS, value: "${KAGENT_NS}"}
-        - {name: A2A_URL, value: "${KAGENT_A2A_URL}/${KAGENT_NS}/${AGENT_NAME}/"}
+        - {name: A2A_URL, value: "${KAGENT_A2A_URL}/agents/${KAGENT_NS}/${AGENT_NAME}"}
         - {name: SCAN_NAMESPACES, value: "${SCAN_NAMESPACES}"}
         - {name: EXCLUDE_NAMESPACES, value: "${EXCLUDE_NAMESPACES}"}
         - {name: EXPECTED_INFRA, value: "${EXPECTED_INFRA}"}
@@ -773,15 +771,15 @@ spec:
 EOF
 }
 
-render_all() { render_tools; render_model; render_agent; render_cronjob; render_watcher; render_admission; }
+render_all() { render_tools; render_model; render_agent; render_watcher_common; render_watcher; render_cronjob; render_admission; }
 
 # ------------------------------------------------------------------ commands
 preflight() {
   need kubectl
-  k get crd sandboxagents.kagent.dev >/dev/null 2>&1 \
-    || die "SandboxAgent CRD missing: install kagent + Agent Substrate first (../../install.sh)"
-  k -n "$KAGENT_NS" get workerpool "$WORKER_POOL" >/dev/null 2>&1 \
-    || warn "WorkerPool $KAGENT_NS/$WORKER_POOL not found; the SandboxAgent will not become Ready"
+  k get crd agents.api.kagent.dev >/dev/null 2>&1 \
+    || die "kagent 1.0 CRDs (agents.api.kagent.dev) missing: install kagent + Agent Substrate first (../../install.sh)"
+  k -n "$KAGENT_NS" get harnesses.api.kagent.dev "$HARNESS" >/dev/null 2>&1 \
+    || warn "Harness $KAGENT_NS/$HARNESS not found ('kagent install' creates kagent-default); the Agent will not become Ready"
   k -n "$AGW_NS" get svc agentgateway-proxy >/dev/null 2>&1 \
     || die "Agent Gateway (svc $AGW_NS/agentgateway-proxy) not found. Run ../../install.sh first"
   if [ "$MODEL_CONFIG" = "create" ]; then
@@ -789,7 +787,7 @@ preflight() {
       || die "secret $KAGENT_NS/$MODEL_KEY_SECRET missing (install.sh creates it)"
   else
     local url
-    url="$(k -n "$KAGENT_NS" get modelconfig "$MODEL_CONFIG" -o jsonpath='{.spec.openAI.baseUrl}' 2>/dev/null || true)"
+    url="$(k -n "$KAGENT_NS" get modelconfigs.api.kagent.dev "$MODEL_CONFIG" -o jsonpath='{.spec.openAI.baseUrl}' 2>/dev/null || true)"
     case "$url" in
       *agentgateway*) ok "ModelConfig $MODEL_CONFIG goes through Agent Gateway ($url)" ;;
       *) die "ModelConfig $MODEL_CONFIG baseUrl '${url:-unset}' is not Agent Gateway; models must go through the gateway" ;;
@@ -826,10 +824,14 @@ cmd_up() {
   # Remove add-ons that the current options turned off.
   has_mode scheduled || k -n "$KAGENT_NS" delete cronjob "${AGENT_NAME}-scan" --ignore-not-found >/dev/null
   if ! has_mode live; then
-    k -n "$KAGENT_NS" delete statefulset,service,configmap,serviceaccount "${AGENT_NAME}-watcher" --ignore-not-found >/dev/null
-    k -n "$KAGENT_NS" delete configmap "${AGENT_NAME}-watcher-script" --ignore-not-found >/dev/null
+    k -n "$KAGENT_NS" delete statefulset,service "${AGENT_NAME}-watcher" --ignore-not-found >/dev/null
     k delete clusterrolebinding,clusterrole "${AGENT_NAME}-watcher" --ignore-not-found >/dev/null
-    delete_roles "${AGENT_NAME}-watcher"; delete_roles "${AGENT_NAME}-watcher-reports"
+    delete_roles "${AGENT_NAME}-watcher"
+    if ! has_mode scheduled; then
+      k -n "$KAGENT_NS" delete serviceaccount "${AGENT_NAME}-watcher" --ignore-not-found >/dev/null
+      k -n "$KAGENT_NS" delete configmap "${AGENT_NAME}-watcher-script" --ignore-not-found >/dev/null
+      delete_roles "${AGENT_NAME}-watcher-reports"
+    fi
   fi
   [ "$ADMISSION" != "off" ] || k delete validatingadmissionpolicybinding,validatingadmissionpolicy "${AGENT_NAME}-host-access" --ignore-not-found >/dev/null
   [ "$TOOLS_HPA" = "on" ] || k -n "$KAGENT_NS" delete hpa "$TOOLS" --ignore-not-found >/dev/null
@@ -844,11 +846,11 @@ cmd_up() {
   fi
   has_mode live && k -n "$KAGENT_NS" rollout status "statefulset/${AGENT_NAME}-watcher" --timeout=3m
   k -n "$KAGENT_NS" rollout status "deploy/${TOOLS}" --timeout=3m
-  log "waiting for SandboxAgent ${AGENT_NAME} (the first one takes 60-90s for the golden snapshot)"
-  if k -n "$KAGENT_NS" wait "sandboxagent/${AGENT_NAME}" --for=condition=Ready --timeout=5m; then
+  log "waiting for Agent ${AGENT_NAME} (the first one takes 60-90s for the golden snapshot)"
+  if k -n "$KAGENT_NS" wait "agents.api.kagent.dev/${AGENT_NAME}" --for=condition=Ready --timeout=5m; then
     ok "${AGENT_NAME} is Ready"
   else
-    die "not Ready yet: kubectl -n $KAGENT_NS describe sandboxagent/${AGENT_NAME}; kubectl -n ate-system get pods"
+    die "not Ready yet: kubectl -n $KAGENT_NS describe agents.api.kagent.dev/${AGENT_NAME}; kubectl -n ate-system get pods"
   fi
 }
 
@@ -872,8 +874,8 @@ cmd_offender() {
 }
 
 cmd_scan() {
-  need kagent "installed by ../../install.sh"
-  local task="${*:-$SCAN_TASK}" url="${KAGENT_URL:-}" pf=""
+  need curl
+  local task="${*:-$SCAN_TASK}" url="${KAGENT_URL:-}" pf="" body out
   if [ -z "$url" ]; then
     k -n "$KAGENT_NS" port-forward svc/kagent-controller 18083:8083 >/dev/null 2>&1 &
     pf=$!
@@ -881,8 +883,18 @@ cmd_scan() {
     url="http://localhost:18083"
     sleep 3
   fi
-  log "asking ${AGENT_NAME}: ${task}"
-  kagent invoke --kagent-url "$url" -n "$KAGENT_NS" --agent "$AGENT_NAME" --task "$task" --stream --timeout 15m
+  task="$(printf '%s' "$task" | sed 's/\\/\\\\/g;s/"/\\"/g')"
+  body="{\"jsonrpc\":\"2.0\",\"id\":\"scan-$$\",\"method\":\"SendMessage\",\"params\":{\"message\":{\"messageId\":\"scan-$$-$(date +%s)\",\"role\":\"ROLE_USER\",\"parts\":[{\"text\":\"${task}\"}]}}}"
+  log "asking ${AGENT_NAME} over A2A (this blocks until the agent finishes, up to 15 min)"
+  out="$(curl -sS --fail-with-body --max-time 900 -H 'Content-Type: application/json' -H 'A2A-Version: 1.0' \
+    -d "$body" "${url}/agents/${KAGENT_NS}/${AGENT_NAME}")" || die "A2A call failed: $out"
+  if command -v jq >/dev/null 2>&1; then
+    printf '%s' "$out" | jq -r '(.result.task // .result) as $t
+      | ([$t.artifacts[]?.parts[]?.text // empty] | join("\n")) as $a
+      | if $a != "" then $a else ([.result.message.parts[]?.text // empty] | join("\n")) end'
+  else
+    printf '%s\n' "$out"; warn "install jq to print only the agent's text"
+  fi
 }
 
 cmd_report() {
@@ -913,7 +925,7 @@ cmd_truth() {
 cmd_config() {
   local v
   for v in AGENT_NAME KAGENT_NS AGW_NS POLICY_FILE MIN_SEVERITY EXPECTED_INFRA SCAN_NAMESPACES \
-           EXCLUDE_NAMESPACES RBAC_SCOPE MODEL_CONFIG MODEL AGW_URL WORKER_POOL TOOLS_IMAGE \
+           EXCLUDE_NAMESPACES RBAC_SCOPE MODEL_CONFIG MODEL AGW_URL HARNESS TOOLS_IMAGE \
            TOOLS_REPLICAS TOOLS_HPA TOOLS_HPA_MAX SCAN_MODE SCAN_SCHEDULE SCAN_TASK WATCH_TRIGGER \
            WATCH_DEBOUNCE WATCH_BATCH_MAX WATCH_MAX_SCANS_PER_HOUR WATCH_SHARDS EVENTS REPORT_STORE \
            ADMISSION ADMISSION_MIN_SEVERITY; do
@@ -925,7 +937,7 @@ cmd_config() {
 cmd_down() {
   log "removing ${AGENT_NAME} and the demo offender"
   k delete --ignore-not-found -f "$HERE/10-demo-offender.yaml"
-  k -n "$KAGENT_NS" delete sandboxagent,remotemcpserver,modelconfig,cronjob,job,hpa,pdb,statefulset,service,deployment,configmap,serviceaccount \
+  k -n "$KAGENT_NS" delete agents.api.kagent.dev,remotemcpservers.api.kagent.dev,modelconfigs.api.kagent.dev,cronjob,job,hpa,pdb,statefulset,service,deployment,configmap,serviceaccount \
     -l "$INSTANCE" --ignore-not-found
   k delete validatingadmissionpolicybinding,validatingadmissionpolicy -l "$INSTANCE" --ignore-not-found
   k delete clusterrolebinding,clusterrole -l "$INSTANCE" --ignore-not-found
