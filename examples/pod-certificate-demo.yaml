@@ -1,0 +1,36 @@
+# Smoke test for the cluster features the installer checks:
+#  - a podCertificate projected volume (PodCertificateRequest API)
+#  - a clusterTrustBundle projected volume (ClusterTrustBundle API)
+#
+# The kubelet only gets a certificate if some controller signs PodCertificateRequests
+# for the signerName below. Agent Substrate's PodCertificate controller does that for its
+# own signers; for a plain test, swap in a signer you run. The trust bundle part works
+# as soon as `install.sh --pki cert-manager` has published kagent-local-root-ca.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: pod-cert-demo
+  namespace: default
+spec:
+  restartPolicy: Never
+  containers:
+  - name: show
+    image: alpine:3.22
+    command: ["sh", "-c", "ls -l /var/run/identity /var/run/trust; sleep 3600"]
+    volumeMounts:
+    - {name: identity, mountPath: /var/run/identity, readOnly: true}
+    - {name: trust, mountPath: /var/run/trust, readOnly: true}
+  volumes:
+  - name: identity
+    projected:
+      sources:
+      - podCertificate:
+          signerName: example.com/demo-signer   # replace with a signer that is running
+          keyType: ECDSAP256
+          credentialBundlePath: credentialbundle.pem
+  - name: trust
+    projected:
+      sources:
+      - clusterTrustBundle:
+          name: kagent-local-root-ca
+          path: ca.crt

@@ -1,0 +1,222 @@
+#!/usr/bin/env bash
+# agentpocctl: one entry point for the local kagent + Agent Substrate + Agent Gateway PoC.
+# Wraps install.sh (cluster, gateway, LLM, tracing, PKI) and the example plugins under
+# examples/<name>/deploy.sh. Works with the bash 3.2 that ships with macOS.
+set -euo pipefail
+
+AGENTPOC_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+INSTALLER="${AGENTPOC_ROOT}/install.sh"
+VERSION="0.1.0"
+
+if [ -t 1 ]; then C_B=$'\033[1m'; C_G=$'\033[32m'; C_Y=$'\033[33m'; C_R=$'\033[31m'; C_0=$'\033[0m'
+else C_B=""; C_G=""; C_Y=""; C_R=""; C_0=""; fi
+log()  { printf '%s==>%s %s\n' "$C_B" "$C_0" "$*"; }
+ok()   { printf '  %s✓%s %s\n' "$C_G" "$C_0" "$*"; }
+warn() { printf '  %s!%s %s\n' "$C_Y" "$C_0" "$*" >&2; }
+die()  { printf '%serror:%s %s\n' "$C_R" "$C_0" "$*" >&2; exit 1; }
+
+usage() {
+  cat <<'EOF'
+agentpocctl: install and drive the local kagent + Agent Substrate + Agent Gateway PoC
+
+USAGE
+  agentpocctl [global flags] <command> [args]
+
+GLOBAL FLAGS (before the command)
+  --config FILE      shared KEY=value file (default: $AGENTPOC_CONFIG, else ./config.env
+                     next to agentpocctl if present). install.sh reads the installer keys;
+                     examples read their own prefixed keys (e.g. POD_SECURITY_*).
+  --profile NAME     profiles/NAME.env for the installer (minimal, local-dev, full, ...).
+                     Precedence: profile < config file < command-line flags
+  --context CTX      kubecontext for verify/status/examples (default: current context).
+                     install/preflight always use the current context, or --create-cluster.
+
+COMMANDS
+  install [flags]          install everything selected by the config, profile and flags
+                           (all install.sh flags work; see: agentpocctl install --help)
+  preflight                check the current cluster and print what is missing
+  verify                   prove agents reach models only through Agent Gateway (+ traces)
+  check-images [IMG...]    check images have a variant for the cluster's CPU (arm64)
+  push-image IMG           copy an image into the local registry
+  models                   list suggested local models
+  status                   kubecontext and pods of every component namespace
+  example list             list example plugins and their actions
+  example NAME [ACTION] [args]
+                           run examples/NAME/deploy.sh ACTION (no action: its help)
+  config init [FILE]       write config.example.env to FILE (default: ./config.env)
+  config show              print the effective non-empty settings from the config file
+  version                  print versions of agentpocctl and the pinned components
+
+EXAMPLES
+  agentpocctl config init && $EDITOR config.env
+  agentpocctl --profile local-dev install
+  agentpocctl verify
+  agentpocctl example pod-security up
+  agentpocctl example pod-security offender
+  agentpocctl example pod-security scan
+
+EXAMPLE PLUGINS
+  Any directory with a deploy.sh under examples/ or in AGENTPOC_EXAMPLES_PATH (colon-
+  separated). Optional example.env holds DESCRIPTION="..." and ACTIONS="a b c".
+  deploy.sh gets AGENTPOC_ROOT, AGENTPOC_CONFIG, KUBE_CONTEXT, KAGENT_NS, AGW_NS, AGW_URL,
+  MODEL_CONFIG and must exit non-zero on failure.
+EOF
+}
+
+# ----------------------------- global flags ----------------------------------
+CONFIG=""
+PROFILE=""
+CONTEXT=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --config)  [ $# -ge 2 ] || die "--config needs a file"; CONFIG="$2"; shift 2;;
+    --profile) [ $# -ge 2 ] || die "--profile needs a name"; PROFILE="$2"; shift 2;;
+    --context) [ $# -ge 2 ] || die "--context needs a name"; CONTEXT="$2"; shift 2;;
+    -h|--help|help) usage; exit 0;;
+    -*) die "unknown global flag $1 (installer flags go after the command: agentpocctl install $1 ...)";;
+    *) break;;
+  esac
+done
+[ $# -gt 0 ] || { usage; exit 0; }
+CMD="$1"; shift
+
+if [ -z "$CONFIG" ]; then
+  if [ -n "${AGENTPOC_CONFIG:-}" ]; then CONFIG="$AGENTPOC_CONFIG"
+  elif [ -f "${AGENTPOC_ROOT}/config.env" ]; then CONFIG="${AGENTPOC_ROOT}/config.env"; fi
+fi
+if [ -n "$CONFIG" ]; then
+  [ -f "$CONFIG" ] || die "config file not found: $CONFIG"
+  CONFIG="$(cd "$(dirname "$CONFIG")" && pwd)/$(basename "$CONFIG")"
+fi
+
+installer_flags() { # config/profile flags for install.sh, one per line
+  # profile first, so the config file's settings win over the profile's
+  [ -z "$PROFILE" ] || printf '%s\n%s\n' --profile "$PROFILE"
+  [ -z "$CONFIG" ] || printf '%s\n%s\n' --config "$CONFIG"
+}
+installer() { # installer <command> [args...]
+  local c="$1"; shift
+  local flags=() f
+  while IFS= read -r f; do flags+=("$f"); done < <(installer_flags)
+  [ -x "$INSTALLER" ] || [ -f "$INSTALLER" ] || die "install.sh not found next to agentpocctl"
+  if [ -n "$CONTEXT" ] && [ "$c" != install ] && [ "$c" != preflight ]; then
+    # install.sh works on the current context; switch only for this process via a temp kubeconfig
+    local tmp; tmp=$(mktemp "${TMPDIR:-/tmp}/agentpocctl-kubeconfig.XXXXXX")
+    kubectl config view --raw > "$tmp"
+    KUBECONFIG="$tmp" kubectl config use-context "$CONTEXT" >/dev/null || { rm -f "$tmp"; die "no kubecontext $CONTEXT"; }
+    local rc=0
+    KUBECONFIG="$tmp" bash "$INSTALLER" "$c" ${flags[@]+"${flags[@]}"} "$@" || rc=$?
+    rm -f "$tmp"; return $rc
+  fi
+  [ -z "$CONTEXT" ] || warn "--context is ignored for ${c}: it uses the current kubecontext ($(kubectl config current-context 2>/dev/null || echo none))"
+  bash "$INSTALLER" "$c" ${flags[@]+"${flags[@]}"} "$@"
+}
+
+# ----------------------------- examples --------------------------------------
+example_dirs() { # every directory holding a deploy.sh, one per line
+  local roots="${AGENTPOC_ROOT}/examples" r d
+  [ -z "${AGENTPOC_EXAMPLES_PATH:-}" ] || roots="${roots}:${AGENTPOC_EXAMPLES_PATH}"
+  local IFS=:
+  for r in $roots; do
+    [ -d "$r" ] || continue
+    for d in "$r"/*/; do
+      d="${d%/}"
+      if [ -f "$d/deploy.sh" ]; then echo "$d"; fi
+    done
+  done
+}
+example_dir() {
+  local d
+  while IFS= read -r d; do
+    if [ "$(basename "$d")" = "$1" ]; then echo "$d"; return 0; fi
+  done < <(example_dirs)
+  return 1
+}
+example_meta() { # example_meta DIR KEY  (reads example.env without sourcing it)
+  [ -f "$1/example.env" ] || return 0
+  sed -n "s/^$2=//p" "$1/example.env" | tail -1 | sed 's/^"\(.*\)"$/\1/; s/^'"'"'\(.*\)'"'"'$/\1/'
+}
+example_list() {
+  local d n=0
+  while IFS= read -r d; do
+    n=$((n+1))
+    printf '%s%s%s  %s\n' "$C_B" "$(basename "$d")" "$C_0" "$(example_meta "$d" DESCRIPTION)"
+    printf '    actions: %s\n    path:    %s\n' "$(example_meta "$d" ACTIONS || true)" "$d"
+  done < <(example_dirs)
+  [ "$n" -gt 0 ] || echo "no examples found (examples/*/deploy.sh or AGENTPOC_EXAMPLES_PATH)"
+}
+example_run() {
+  local name="${1:-}"; [ -n "$name" ] || die "usage: agentpocctl example NAME [ACTION] [args]  (agentpocctl example list)"
+  shift
+  local dir actions action
+  dir=$(example_dir "$name") || die "no example named ${name} (agentpocctl example list)"
+  action="${1:-help}"; [ $# -eq 0 ] || shift
+  actions=$(example_meta "$dir" ACTIONS || true)
+  if [ -n "$actions" ] && [ "$action" != help ]; then
+    case " $actions " in *" $action "*) ;; *) die "${name} has no action ${action} (actions: ${actions})";; esac
+  fi
+  export AGENTPOC_ROOT
+  export AGENTPOC_CONFIG="$CONFIG"
+  export KUBE_CONTEXT="${CONTEXT:-${KUBE_CONTEXT:-$(kubectl config current-context 2>/dev/null || true)}}"
+  export KAGENT_NS="${KAGENT_NS:-kagent}"
+  export AGW_NS="${AGW_NS:-agentgateway-system}"
+  export AGW_URL="${AGW_URL:-http://agentgateway-proxy.${AGW_NS}.svc.cluster.local/v1}"
+  export MODEL_CONFIG="${MODEL_CONFIG:-agentgateway-model}"
+  [ "$action" = help ] || log "example ${name}: ${action} (context ${KUBE_CONTEXT:-none})"
+  bash "$dir/deploy.sh" "$action" "$@"
+}
+
+# ----------------------------- other commands --------------------------------
+cmd_status() {
+  local ctx ns
+  ctx="${CONTEXT:-$(kubectl config current-context 2>/dev/null || true)}"
+  [ -n "$ctx" ] || die "no current kubecontext"
+  log "Context ${ctx}"
+  kubectl --context "$ctx" version 2>/dev/null | sed -n 's/^Server Version: /  server /p' || true
+  for ns in kagent ate-system agentgateway-system llm telemetry cert-manager step-ca; do
+    if kubectl --context "$ctx" get ns "$ns" >/dev/null 2>&1; then
+      log "${ns}"
+      kubectl --context "$ctx" -n "$ns" get pods --no-headers 2>/dev/null \
+        | awk '{printf "  %-55s %-10s %s\n", $1, $2, $3}'
+    fi
+  done
+  if kubectl --context "$ctx" get modelconfigs -A >/dev/null 2>&1; then
+    log "ModelConfigs"
+    kubectl --context "$ctx" get modelconfigs -A --no-headers 2>/dev/null | awk '{printf "  %s/%s\n", $1, $2}'
+  fi
+}
+
+cmd_config() {
+  local sub="${1:-show}" dest
+  case "$sub" in
+    init)
+      dest="${2:-${AGENTPOC_ROOT}/config.env}"
+      [ ! -e "$dest" ] || die "${dest} exists; edit it or pass another path"
+      cp "${AGENTPOC_ROOT}/config.example.env" "$dest"
+      ok "wrote ${dest} (used automatically when it sits next to agentpocctl; otherwise --config ${dest})";;
+    show)
+      [ -n "$CONFIG" ] || die "no config file (agentpocctl config init, or --config FILE)"
+      log "Settings from ${CONFIG}"
+      sed 's/[[:space:]]#.*$//; s/[[:space:]]*$//' "$CONFIG" | grep -E '^[A-Z][A-Z0-9_]*=.+' || echo "  (all defaults)"
+      [ -z "$PROFILE" ] || { log "Profile ${PROFILE}"; grep -E '^[A-Z]' "${AGENTPOC_ROOT}/profiles/${PROFILE}.env"; };;
+    *) die "usage: agentpocctl config init [FILE] | show";;
+  esac
+}
+
+cmd_version() {
+  echo "agentpocctl ${VERSION}"
+  sed -n 's/^: "\${\([A-Z_]*\):=\([^}]*\)}".*/  \1=\2/p' "$INSTALLER"
+}
+
+case "$CMD" in
+  install|preflight|verify|check-images|push-image|models) installer "$CMD" "$@";;
+  example|examples)
+    case "${1:-list}" in
+      list|ls) example_list;;
+      *) example_run "$@";;
+    esac;;
+  status)  cmd_status;;
+  config)  cmd_config "$@";;
+  version|--version) cmd_version;;
+  *) die "unknown command ${CMD} (agentpocctl --help)";;
+esac
