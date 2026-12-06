@@ -14,7 +14,7 @@ set -Eeuo pipefail
 # ----------------------------- pinned versions -------------------------------
 # Override any of these through the environment, e.g. KAGENT_VERSION=1.0.2 ./install.sh
 # Checked against upstream docs on 2026-12-05.
-INSTALLER_REV="2026-12-06.6"   # bumped on every change; printed at start and by 'agentpocctl version'
+INSTALLER_REV="2026-12-06.7"   # bumped on every change; printed at start and by 'agentpocctl version'
 : "${KAGENT_VERSION:=1.0.1}"                 # kagent CLI + charts (kagent.dev/docs/kagent/latest/setup/installation)
 : "${NODE_IMAGE:=docker.io/kindest/node:v1.37.0}" # `container cluster` defaults to v1.35.x; kagent 1.0 / Substrate 1.0 need 1.37+
 : "${MIN_CONTAINER_VERSION:=1.7.1}"          # apple/container with the `container cluster` command (renamed from `k8s`)
@@ -73,6 +73,7 @@ NFS_MOUNT_OPTIONS="nfsvers=3,tcp,hard,nolock"
 NFS_CONTROLLER_REPLICAS=1
 AGENTGATEWAY=false         # forced on whenever kagent or a local LLM is installed: models are only reached through it
 MODEL=""                   # model name the gateway serves; defaults per provider
+LOCKDOWN_NAMESPACES=""     # namespaces that get the egress NetworkPolicy (default: kagent); never ate-system
 EGRESS_LOCKDOWN="on"       # on | off: NetworkPolicies so kagent/Substrate pods can only reach models via the gateway
 TARGET_ARCH=""             # arm64 | amd64, detected from the nodes (Apple container: always arm64)
 MODEL_SET=false
@@ -131,7 +132,7 @@ CNI CNI_MANIFEST SHARED_IMAGE_STORE REGISTRY_MODE REGISTRY_URL REGISTRY_PORT
 INSTALL_KAGENT KAGENT_VERSION PROVIDER MODEL LLM LLM_MODEL LLM_URL LLM_HOST_IP LLM_PVC_SIZE
 STORAGE_CLASS STORAGE STORAGE_DEFAULT BLOCK_CLASS FILE_CLASS NFS_SERVER NFS_SHARE NFS_HOST_PATH NFS_MOUNT_OPTIONS
 NFS_CONTROLLER_REPLICAS VALUES_CSI_NFS HOSTPATH_CSI_VERSION SNAPSHOTTER_VERSION CSI_NFS_CHART_VERSION
-GATEWAY_BACKEND_FILE EGRESS_LOCKDOWN TRACING TRACING_BACKEND OTLP_ENDPOINT COLLECTOR_CONFIG_FILE
+GATEWAY_BACKEND_FILE EGRESS_LOCKDOWN LOCKDOWN_NAMESPACES TRACING TRACING_BACKEND OTLP_ENDPOINT COLLECTOR_CONFIG_FILE
 CERT_MANAGER TRUST_MANAGER PKI ADDONS RENDER_DIR
 WORKERPOOL_REPLICAS GATEWAY_REPLICAS COLLECTOR_REPLICAS OLLAMA_REPLICAS OLLAMA_CPU OLLAMA_MEMORY
 OLLAMA_CPU_LIMIT OLLAMA_MEMORY_LIMIT COLLECTOR_CPU COLLECTOR_MEMORY COLLECTOR_MEMORY_LIMIT JAEGER_MEMORY_LIMIT
@@ -1529,7 +1530,14 @@ apply_egress_lockdown() {
 "; fi
   done
 
-  for ns in "$KAGENT_NS" ate-system; do
+  # Only the kagent namespace. ate-system is Substrate's own: it ships its NetworkPolicies,
+  # and sandboxed agents leave only through atenet-egress, which is default-deny and allows
+  # just what kagent derives from ModelConfigs (the gateway) plus EgressPolicies. A blanket
+  # policy there also restricted ate-controller, atelet, rustfs and postgres.
+  if ! $DRY_RUN && kubectl -n ate-system get networkpolicy models-via-agentgateway-only >/dev/null 2>&1; then
+    kubectl -n ate-system delete networkpolicy models-via-agentgateway-only >/dev/null && ok "removed the old ate-system policy (Substrate's atenet-egress enforces this there)"
+  fi
+  for ns in ${LOCKDOWN_NAMESPACES:-$KAGENT_NS}; do
     if ! $DRY_RUN && ! kubectl get ns "$ns" >/dev/null 2>&1; then continue; fi
     kapply <<EOF
 apiVersion: networking.k8s.io/v1
@@ -1575,7 +1583,8 @@ EOF
   # (kagent UI: "Could not load model configurations: the operation timed out").
   # Allow it by entity; Cilium adds this to the NetworkPolicy's allows.
   if kubectl get crd ciliumnetworkpolicies.cilium.io >/dev/null 2>&1 || { $DRY_RUN && [ "$CNI" = "cilium" ]; }; then
-    for ns in "$KAGENT_NS" ate-system; do
+    if ! $DRY_RUN; then kubectl -n ate-system delete ciliumnetworkpolicy allow-kube-apiserver --ignore-not-found >/dev/null 2>&1 || true; fi
+    for ns in ${LOCKDOWN_NAMESPACES:-$KAGENT_NS}; do
       if ! $DRY_RUN && ! kubectl get ns "$ns" >/dev/null 2>&1; then continue; fi
       kapply >/dev/null <<EOF
 apiVersion: cilium.io/v2
@@ -1590,7 +1599,7 @@ spec:
   - toEntities: [kube-apiserver]
 EOF
     done
-    ok "Cilium: kagent and ate-system pods may reach the API server (toEntities kube-apiserver)"
+    ok "Cilium: kagent pods may reach the API server (toEntities kube-apiserver)"
   fi
   if ! $DRY_RUN && ! kubectl -n kube-system get ds cilium >/dev/null 2>&1; then
     warn "no Cilium found: the bundled kindnet may not enforce NetworkPolicy. './install.sh verify' shows"
@@ -2180,9 +2189,9 @@ verify_model_path() {
   body="{\\\"model\\\":\\\"${MODEL}\\\",\\\"max_tokens\\\":5,\\\"messages\\\":[{\\\"role\\\":\\\"user\\\",\\\"content\\\":\\\"Reply with OK\\\"}]}"
   host_ip=$(kubectl -n "$LLM_NS" get endpointslice llm-host -o jsonpath='{.endpoints[0].addresses[0]}' 2>/dev/null || true)
   local llm_port; llm_port=$(kubectl -n "$LLM_NS" get svc llm -o jsonpath='{.spec.ports[0].port}' 2>/dev/null || echo "$LLM_SVC_PORT")
-  # ate-system is where Substrate's egress gateway sends sandbox traffic from; kagent is
-  # where non-sandboxed agents run.
-  for ns in ate-system "$KAGENT_NS"; do
+  # kagent is where the controller and non-sandboxed pods run (our NetworkPolicy);
+  # sandboxed agents are checked through Substrate's egress-gateway denials below.
+  for ns in ${LOCKDOWN_NAMESPACES:-$KAGENT_NS}; do
     kubectl get ns "$ns" >/dev/null 2>&1 || continue
     # The lockdown must not cut pods off from the API server (kagent controller, Substrate).
     code=$(probe "$ns" "curl -sk -o /dev/null -w '%{http_code}' -m 5 https://kubernetes.default.svc/version")
@@ -2267,7 +2276,7 @@ EOF
   [ -n "$STORAGE_CLASS" ] && echo "  Storage:        PVCs use StorageClass ${STORAGE_CLASS}$( [ "$STORAGE" != none ] && echo " (Mac provisioner: ${STORAGE})")"
   [ -n "$CONFIG_FILES" ] && echo "  Config:         ${CONFIG_FILES}"
   [ -n "$RENDER_DIR" ] && echo "  Manifests:      ${RENDER_DIR}"
-  [ "$EGRESS_LOCKDOWN" = "on" ] && $INSTALL_KAGENT && echo "  Egress:         kagent + ate-system pods can't reach models except through Agent Gateway (./install.sh verify)"
+  [ "$EGRESS_LOCKDOWN" = "on" ] && $INSTALL_KAGENT && echo "  Egress:         ${LOCKDOWN_NAMESPACES:-$KAGENT_NS} pods (NetworkPolicy) and sandboxed agents (Substrate egress) reach models only through Agent Gateway (agentpocctl verify)"
   [ "$PKI" = "cert-manager" ] && echo "  PKI:            ClusterIssuer local-intermediate-ca (leafs), local-root-ca (new intermediates)"
   [ "$PKI" = "step-ca" ] && echo "  PKI:            step-ca in namespace step-ca"
   $INSTALL_KAGENT || return 0

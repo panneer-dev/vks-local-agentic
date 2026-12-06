@@ -306,10 +306,15 @@ Gateway may reach (an ingress NetworkPolicy in namespace `llm`).
 - For sandboxed agents, Substrate's egress gateway is default-deny, and kagent derives an allow
   rule from each ModelConfig endpoint. Because every ModelConfig names the gateway, that is
   the only model destination a sandbox is allowed.
-- NetworkPolicies (`--egress-lockdown on`, the default): pods in `kagent` and `ate-system`
-  may only reach in-cluster and private addresses (plus the API server), with the Mac running
+- NetworkPolicies (`--egress-lockdown on`, the default): pods in `kagent` (or
+  `LOCKDOWN_NAMESPACES`) may only reach in-cluster and private addresses, plus the API server
+  (on Cilium through a `toEntities: kube-apiserver` CiliumNetworkPolicy, because Cilium's
+  ipBlock doesn't match nodes). `ate-system` is left to Substrate: it ships its own
+  NetworkPolicies, and sandboxed agents leave only through `atenet-egress`, which is
+  default-deny and allows what kagent derives from ModelConfigs (the gateway) plus
+  EgressPolicies. A blanket policy there also restricted Substrate's own components. The Mac running
   Ollama carved out, so the public provider APIs and the host Ollama are unreachable except
-  through the gateway. The `ollama` namespace only accepts traffic from `agentgateway-system`.
+  through the gateway. The `llm` namespace only accepts traffic from `agentgateway-system`.
   The bundled kindnet may not enforce NetworkPolicy, so `--create-cluster` installs Cilium
   when lockdown is on (`--cni auto`); on an existing cluster it depends on its CNI, and the
   script warns when it finds no Cilium.
