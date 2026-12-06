@@ -32,6 +32,8 @@ load_shared_config() {
       case "$key" in POD_SECURITY_[A-Z]*) ;; *) continue;; esac
       case "$key" in *[!A-Z0-9_]*) continue;; esac
       [ -n "${!key+x}" ] && continue          # POD_SECURITY_FOO in env wins over the file
+      v="${v%%[[:space:]]#*}"                 # drop a trailing ' # comment'
+      v="${v%"${v##*[![:space:]]}"}"           # and trailing spaces
       v="${v%\"}"; v="${v#\"}"; v="${v%\'}"; v="${v#\'}"
       printf -v "${key#POD_SECURITY_}" '%s' "$v"
     done < "$f"
