@@ -29,7 +29,7 @@ export OPENAI_API_KEY=sk-...
 ./agentpocctl install
 
 ./agentpocctl preflight            # can the current cluster run Agent Substrate?
-./agentpocctl verify               # gateway path works, direct paths blocked, traces join
+./agentpocctl verify               # gateway path works, direct paths blocked, traces join, PVC check
 ./agentpocctl status               # pods per component namespace + ModelConfigs
 
 # Example plugins
@@ -56,7 +56,7 @@ agentpocctl [--config FILE] [--profile NAME] [--context CTX] <command> [args]
 | Command | What it does |
 |---|---|
 | `install [flags]` | Runs `install.sh` with the profile, config file and any installer flag. |
-| `preflight`, `verify`, `check-images [IMG...]`, `push-image IMG`, `models` | The installer's other commands. |
+| `preflight`, `verify`, `verify-storage`, `check-images [IMG...]`, `push-image IMG`, `models` | The installer's other commands. |
 | `status` | Current context, pods in kagent, ate-system, agentgateway-system, llm, telemetry, cert-manager, step-ca, and every ModelConfig. |
 | `example list` | Example plugins with description, actions and path. |
 | `example NAME [ACTION] [args]` | Runs `examples/NAME/deploy.sh ACTION`; no action prints its help. |
@@ -94,6 +94,7 @@ agentpocctl [--config FILE] [--profile NAME] [--context CTX] <command> [args]
 | Tracing | `--tracing-backend jaeger\|tempo\|otlp` (`--otlp-endpoint` for your own collector or SaaS) | `--scale collector=N`, `--resources collector=...`, `--collector-config FILE`, `--values tempo=FILE`, `--values grafana=FILE` |
 | Certificates | `--cert-manager`, `--trust-manager`, `--pki cert-manager\|step-ca` | `--values cert-manager=FILE`, `trust-manager=`, `step-ca=` |
 | Anything else | `--addon PATH` (repeatable): `*.yaml` applied, `*.sh` run, directories in name order | see [addons/README.md](addons/README.md) |
+| Storage | Managed cluster: `--storage-class NAME`. Mac: `--storage block\|file\|block,file\|none` | `--scale nfs-controller=N`, `--values csi-nfs=FILE`, `--nfs-server/--nfs-share`, `--no-default-storage-class` |
 | GitOps / review | `--render-dir DIR` writes every generated manifest, numbered | |
 
 - **`--values COMP=FILE`.** Applied after the script's own settings, so your file wins.
@@ -113,6 +114,56 @@ runtime sockets, dangerous capabilities, root), plus a harmless offender for it 
 It scans live by default (a watcher sends new or changed pods to the agent and records
 findings as pod Events), with optional scheduled scans and an admission policy. Its model
 traffic goes only through Agent Gateway. Run it with `agentpocctl example pod-security up`.
+
+## Storage
+
+**Clusters whose storage is already managed (DC).** The installer installs no provisioner. Pass
+`--storage-class NAME` (or `STORAGE_CLASS=NAME` in `config.env`).
+- Every PVC the installer creates uses that class: the Ollama model cache (`--llm cluster`)
+  and the step-ca database.
+- Add-ons and examples get it as `STORAGE_CLASS`.
+- Preflight checks that the class exists.
+- Without the flag, PVCs use the cluster's default class.
+- kagent's bundled dev Postgres always uses the default class, and preflight says so when
+  that differs from yours.
+- `--storage block|file` on such a cluster stops with an error unless you add `--force`.
+
+**Local Mac (Apple container).** kind's node image only ships `local-path`, which has no
+snapshots, raw block, expansion or RWX. So on an Apple container cluster the installer adds
+a provisioner (`--storage auto`, the default):
+
+| `--storage` | What you get | Built on |
+|---|---|---|
+| `block` (default on the Mac) | EBS-style volumes: RWO, `volumeMode: Block` or `Filesystem`, VolumeSnapshots, online expansion, `WaitForFirstConsumer` | [CSI hostpath driver](https://github.com/kubernetes-csi/csi-driver-host-path) v1.19.0 + [external-snapshotter](https://github.com/kubernetes-csi/external-snapshotter) v8.7.0; volumes are files / loop devices on the node VM's disk |
+| `file` | RWX volumes any node can mount, snapshots (tarballs), expansion; the same access model as NFS file storage in a DC | [csi-driver-nfs](https://github.com/kubernetes-csi/csi-driver-nfs) 4.13.6, served by the Mac's own `nfsd` |
+| `block,file` | both; `block` is the default class | |
+| `none` | leave storage alone (`local-path` class `standard` stays default) | |
+
+There is no real EBS on a Mac; `block` is the closest local equivalent. It is a CSI driver
+with the same volume lifecycle (dynamic provisioning, snapshots, restore, clone, resize, raw
+block devices), so manifests written for EBS-style StorageClasses work by changing only the
+class name. Its limits:
+- It is the Kubernetes CSI team's reference driver, not a production driver.
+- Volumes live on the node VM that runs `csi-hostpathplugin-0`, so with `--workers` the
+  pods using them are scheduled there.
+- Data is gone when the cluster is deleted.
+
+**`file` details.**
+- The installer asks before it edits `/etc/exports` with sudo. It exports `--nfs-path`
+  (default `/Users/Shared/agentpoc-nfs`) only to the `container` network (`-network
+  192.168.64.0 -mask 255.255.255.0`), with `-mapall` to your user, then runs
+  `nfsd enable/update`.
+- If `showmount -e 192.168.64.1` doesn't list the export, give `/sbin/nfsd` Full Disk
+  Access in System Settings.
+- `--nfs-server HOST --nfs-share PATH` points it at another NFS server (a NAS) instead of
+  the Mac.
+
+**Classes and checks.**
+- The Mac class becomes the cluster default (`--no-default-storage-class` to keep
+  `standard`), and `STORAGE_CLASS` defaults to it.
+- `agentpocctl verify-storage` (also part of `verify`) creates a PVC per class: RWX for
+  `file`. A non-root pod then writes and reads it, and a VolumeSnapshot is taken where the
+  driver has a VolumeSnapshotClass.
 
 ## What it needs on the Mac
 
@@ -346,3 +397,7 @@ Substrate's pools isn't covered by the public kagent docs yet.
 - apple/container command reference: https://github.com/apple/container/blob/main/docs/command-reference.md
 - Cilium on apple/container (same doc): `helm template cilium ... --set ipam.mode=kubernetes`
 - trust-manager: https://cert-manager.io/docs/trust/trust-manager/
+- CSI hostpath driver (reference driver, deploy layout): https://github.com/kubernetes-csi/csi-driver-host-path/blob/master/docs/deploy-1.17-and-later.md
+- external-snapshotter (CRDs + snapshot-controller): https://github.com/kubernetes-csi/external-snapshotter/releases
+- csi-driver-nfs chart and StorageClass parameters: https://github.com/kubernetes-csi/csi-driver-nfs/tree/master/charts ,
+  https://github.com/kubernetes-csi/csi-driver-nfs/blob/master/docs/driver-parameters.md
