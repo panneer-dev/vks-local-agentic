@@ -192,10 +192,13 @@ cmd_status() {
   done
   log "StorageClasses"
   kubectl --context "$ctx" get storageclass --no-headers 2>/dev/null | awk '{printf "  %s\n", $0}' || true
-  if kubectl --context "$ctx" get modelconfigs -A >/dev/null 2>&1; then
-    log "ModelConfigs"
-    kubectl --context "$ctx" get modelconfigs -A --no-headers 2>/dev/null | awk '{printf "  %s/%s\n", $1, $2}'
-  fi
+  local r
+  for r in modelconfigs.api.kagent.dev agents.api.kagent.dev harnesses.api.kagent.dev; do
+    if kubectl --context "$ctx" get "$r" -A >/dev/null 2>&1; then
+      log "${r%%.*}"
+      kubectl --context "$ctx" get "$r" -A --no-headers 2>/dev/null | awk '{printf "  %s/%s\n", $1, $2}'
+    fi
+  done
 }
 
 cmd_config() {
