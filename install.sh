@@ -14,6 +14,7 @@ set -Eeuo pipefail
 # ----------------------------- pinned versions -------------------------------
 # Override any of these through the environment, e.g. KAGENT_VERSION=1.0.2 ./install.sh
 # Checked against upstream docs on 2026-12-05.
+INSTALLER_REV="2026-12-06.5"   # bumped on every change; printed at start and by 'agentpocctl version'
 : "${KAGENT_VERSION:=1.0.1}"                 # kagent CLI + charts (kagent.dev/docs/kagent/latest/setup/installation)
 : "${NODE_IMAGE:=docker.io/kindest/node:v1.37.0}" # `container cluster` defaults to v1.35.x; kagent 1.0 / Substrate 1.0 need 1.37+
 : "${MIN_CONTAINER_VERSION:=1.7.1}"          # apple/container with the `container cluster` command (renamed from `k8s`)
@@ -666,6 +667,7 @@ probe() { # probe <namespace> <sh -c command>
 
 # ----------------------------- prerequisites ---------------------------------
 check_host() {
+  log "install.sh ${INSTALLER_REV}$(git -C "$SCRIPT_DIR" rev-parse --short HEAD 2>/dev/null | sed 's/^/ (git /; s/$/)/')"
   log "Checking host tools"
   if [ "$(uname -s)" = "Darwin" ]; then
     if [ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" = "1" ]; then
@@ -878,6 +880,12 @@ preflight() {
   if [ "${minor:-0}" -ge 37 ]; then ok "Kubernetes $sv (>= 1.37: pod certificates and ClusterTrustBundles are GA)"
   elif [ "${minor:-0}" -ge 35 ]; then warn "Kubernetes $sv: kagent 1.0 documents 1.37+; 1.35/1.36 only work with the gates + runtime-config enabled"
   else bad "Kubernetes $sv is too old for Agent Substrate 1.0 (needs 1.37+)"; PRE_FAIL=1; fi
+  local cv cminor
+  cv=$(kubectl version -o json 2>/dev/null | grep -A8 '"clientVersion"' | grep -m1 gitVersion | grep -o 'v[0-9][^"]*' || true)
+  cminor=$(printf '%s' "$cv" | cut -d. -f2 | sed 's/[^0-9].*//')
+  if [ -n "$cminor" ] && [ -n "$minor" ] && [ $((minor - cminor)) -gt 1 ]; then
+    warn "kubectl ${cv} is more than one minor version behind the cluster (${sv}); upgrade it: brew upgrade kubectl"
+  fi
 
   local res
   res=$(kubectl api-resources --api-group=certificates.k8s.io -o name 2>/dev/null || true)
@@ -1755,32 +1763,45 @@ install_kagent() {
 }
 
 # kagent 1.0 serves its API as api.kagent.dev/v1alpha3 (Agent + Harness + ModelConfig);
-# pre-1.0 releases served kagent.dev/v1alpha2. Ask the cluster which one it has.
+# pre-1.0 releases served kagent.dev/v1alpha2. Read the CRD itself rather than API
+# discovery: `kubectl api-resources` exits non-zero when any aggregated API (e.g. a
+# Substrate or metrics APIService still starting) is unavailable, which under pipefail
+# hid a ModelConfig CRD that was there.
 KAGENT_API=""
+modelconfig_crd_api() { # api.kagent.dev/v1alpha3 if that CRD is Established, else empty
+  local g v est
+  for g in api.kagent.dev kagent.dev; do
+    est=$(kubectl get crd "modelconfigs.${g}" -o jsonpath='{.status.conditions[?(@.type=="Established")].status}' 2>/dev/null || true)
+    [ "$est" = "True" ] || continue
+    v=$(kubectl get crd "modelconfigs.${g}" -o jsonpath='{range .spec.versions[?(@.storage==true)]}{.name}{end}' 2>/dev/null || true)
+    if [ -n "$v" ]; then echo "${g}/${v}"; return 0; fi
+  done
+  return 0
+}
 kagent_api() {
   if [ -z "$KAGENT_API" ]; then
-    local g v
-    for g in api.kagent.dev kagent.dev; do
-      v=$(kubectl api-resources --api-group="$g" --no-headers 2>/dev/null | awk '$NF=="ModelConfig"{print $(NF-2); exit}')
-      if [ -n "$v" ]; then KAGENT_API="$v"; break; fi
-    done
-    [ -n "$KAGENT_API" ] || KAGENT_API="api.kagent.dev/v1alpha3"   # what kagent 1.0.x installs
+    KAGENT_API=$(modelconfig_crd_api)
+    if [ -z "$KAGENT_API" ]; then
+      $DRY_RUN || die "no kagent ModelConfig CRD is established. Check: kubectl get crd | grep -i kagent"
+      KAGENT_API="api.kagent.dev/v1alpha3"   # dry run: what kagent 1.0.x installs
+    fi
   fi
   echo "$KAGENT_API"
 }
 # Fully qualified resource name, so the legacy kagent.dev kinds of the same name never match.
 kres() { local api; api=$(kagent_api); echo "$1.${api%%/*}"; }
-have_kagent_api() {
-  kubectl api-resources --api-group=api.kagent.dev --no-headers 2>/dev/null | grep -q ' ModelConfig$' \
-    || kubectl api-resources --api-group=kagent.dev --no-headers 2>/dev/null | grep -q ' ModelConfig$'
-}
+have_kagent_api() { [ -n "$(modelconfig_crd_api)" ]; }
 
 configure_kagent_model() {
-  log "kagent ModelConfigs -> Agent Gateway ${AGW_URL} (${PROVIDER}: ${MODEL})"
+  log "kagent ModelConfigs -> Agent Gateway ${AGW_URL} (${PROVIDER}: ${MODEL}, API $(kagent_api))"
   if ! $DRY_RUN; then
     local i
-    for i in $(seq 1 30); do have_kagent_api && break; sleep 2; done
-    have_kagent_api || die "kagent's ModelConfig CRD isn't served yet (kubectl api-resources | grep -i modelconfig); rerun once kagent is up"
+    for i in $(seq 1 60); do have_kagent_api && break; sleep 2; done
+    if ! have_kagent_api; then
+      bad "kagent's ModelConfig CRD isn't established after 2 minutes. kagent CRDs on this cluster:"
+      kubectl get crd 2>/dev/null | grep -i kagent | sed 's/^/    /' || echo "    (none)"
+      die "rerun once 'kubectl get crd modelconfigs.api.kagent.dev' shows it"
+    fi
   fi
   local mc; mc=$(kres modelconfigs)
   kubectl create secret generic agentgateway-client-key -n "$KAGENT_NS" --from-literal=API_KEY="$GATEWAY_CLIENT_KEY" \
