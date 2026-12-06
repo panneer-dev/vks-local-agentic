@@ -117,6 +117,41 @@ It scans live by default (a watcher sends new or changed pods to the agent and r
 findings as pod Events), with optional scheduled scans and an admission policy. Its model
 traffic goes only through Agent Gateway. Run it with `agentpocctl example pod-security up`.
 
+## Claude credentials (`--anthropic-auth`)
+
+Agents and kagent never see a Claude credential: their ModelConfig carries a placeholder and
+talks to Agent Gateway. What changes is how the gateway gets the credential.
+
+| Mode | Where the credential lives | Rotates? |
+|---|---|---|
+| `secret` (default) | API key in Secret `agentgateway-system/anthropic-secret` | No. You replace it by hand. |
+| `wif` | Nowhere at rest. `claude-key-broker` asks the Kubernetes API for a fresh service-account JWT (audience `https://api.anthropic.com`), exchanges it at `/v1/oauth/token` for a `sk-ant-oat01` token and keeps it in memory | **Yes, truly.** A new token every ~8 min (lifetime set by the federation rule, 600 s by default); nothing long-lived exists to leak. |
+| `file` | Static API key in Vault/OpenBao (or any store with a CSI provider), mounted on tmpfs in the broker pod only, with no Secret sync | **Refresh only.** Rotate the key in the store; the broker re-reads the file within ~15 s. |
+
+Why a broker: Agent Gateway's backend auth reads only a Kubernetes Secret or an inline value,
+so for `wif` and `file` the `anthropic` backend points at `claude-key-broker` (same namespace,
+NetworkPolicy allows only gateway-namespace pods), which adds the credential and streams to
+`api.anthropic.com` over TLS. Switching to `wif`/`file` deletes the old `anthropic-secret`.
+
+Why not auto-rotate static keys: the Admin API can list keys and set them `inactive` or
+`archived`, but it cannot create one, so a job can retire keys but not mint replacements.
+Workload Identity Federation is Anthropic's answer to that.
+
+Set up `wif` once:
+
+```sh
+./install.sh wif-info            # prints issuer URL, inline JWKS and the rule values
+# Claude Console > Workload identity > Connect workload > Kubernetes: create issuer (inline JWKS),
+# service account, rule (subject system:serviceaccount:agentgateway-system:claude-key-broker,
+# audience https://api.anthropic.com). Put the IDs (not secrets) in config.env, then:
+./agentpocctl install --config config.env --add-provider anthropic --anthropic-auth wif
+kubectl -n agentgateway-system logs deploy/claude-key-broker     # "wif: new access token, valid 600s"
+```
+
+When the cluster's service-account signing key changes (rebuild/upgrade), rerun `wif-info` and
+update the issuer's inline keys. After moving to `wif`, archive the old API key in the Console
+(or `POST /v1/organizations/api_keys/{id}` with `{"status":"archived"}`).
+
 ## Storage
 
 **Clusters whose storage is already managed (DC).** The installer installs no provisioner. Pass
@@ -198,6 +233,7 @@ class name. Its limits:
 | Gateway | *(always)* | Installed with kagent or `--llm`: Gateway API CRDs, agentgateway, a `Gateway`, and one `AgentgatewayBackend` + `HTTPRoute` (`/v1`) to the chosen model. |
 | | `--model NAME` | Hosted model for `openai`/`anthropic` (defaults `gpt-5.4-nano`, `claude-sonnet-5-5`). |
 | | `--add-provider anthropic\|openai[=MODEL]` | Repeatable. Adds a hosted provider next to the default model: key Secret in `agentgateway-system` (from `ANTHROPIC_API_KEY`/`OPENAI_API_KEY`), backend + route `/<provider>`, and ModelConfig `kagent/<provider>` pointing at the gateway. kagent never holds the real key. |
+| | `--anthropic-auth secret\|wif\|file` | How the gateway authenticates to Claude. `wif`: no static key; `claude-key-broker` trades its service-account JWT for short-lived Claude tokens. `file`: broker reads the key from `--anthropic-key-volume` (Vault/OpenBao via Secrets Store CSI). See *Claude credentials*. |
 | | `--egress-lockdown on\|off` | `on` (default): NetworkPolicies so kagent and Substrate pods can't reach Ollama or the internet directly. |
 | Tracing | `--tracing`, `--tracing-backend jaeger\|tempo\|otlp` | OTel Collector + backend; kagent runtimes (sandboxes included) and Agent Gateway export spans. |
 | Certs | `--cert-manager`, `--trust-manager` | Install cert-manager (and trust-manager). |
