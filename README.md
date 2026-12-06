@@ -110,7 +110,9 @@ agentpocctl [--config FILE] [--profile NAME] [--context CTX] <command> [args]
 [`examples/pod-security/`](examples/pod-security/) deploys a read-only SandboxAgent that
 finds pods trying to gain elevated host access (privileged, host namespaces, hostPath,
 runtime sockets, dangerous capabilities, root), plus a harmless offender for it to catch.
-Its model traffic goes only through Agent Gateway.
+It scans live by default (a watcher sends new or changed pods to the agent and records
+findings as pod Events), with optional scheduled scans and an admission policy. Its model
+traffic goes only through Agent Gateway. Run it with `agentpocctl example pod-security up`.
 
 ## What it needs on the Mac
 

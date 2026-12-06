@@ -4,7 +4,8 @@
 #   ./deploy.sh up            render from config.env + policy.conf + prompt.md and apply
 #   ./deploy.sh offender      the harmless demo offender workloads
 #   ./deploy.sh scan [TASK]   ask the agent now (default: SCAN_TASK)
-#   ./deploy.sh report        show the latest scheduled report (SCAN_MODE=scheduled)
+#   ./deploy.sh report        latest live report (ConfigMap) and latest scheduled report
+#   ./deploy.sh logs          follow the live watcher's log
 #   ./deploy.sh truth         raw pod fields from kubectl, to check the agent's report
 #   ./deploy.sh render [DIR]  write the manifests to DIR (default ./rendered), apply nothing
 #   ./deploy.sh config        print the effective options and enabled checks
@@ -18,7 +19,7 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 
-usage() { sed -n '2,16p' "$HERE/deploy.sh" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,17p' "$HERE/deploy.sh" | sed 's/^# \{0,1\}//'; }
 
 # Example-specific settings: POD_SECURITY_FOO=bar sets FOO. They come from the shared
 # agentpocctl file ($AGENTPOC_CONFIG) and then from the environment (env wins), and they
@@ -59,6 +60,8 @@ csv()  { echo "$1" | tr ',' '\n' | sed 's/^ *//;s/ *$//' | grep -v '^$' || true;
 join() { csv "$1" | paste -sd, - | sed 's/,/, /g'; }
 sev_rank() { case "$1" in CRITICAL) echo 4;; HIGH) echo 3;; MEDIUM) echo 2;; LOW) echo 1;; *) echo 0;; esac; }
 policy_path() { if [ -f "$POLICY_FILE" ]; then echo "$POLICY_FILE"; else echo "$HERE/$POLICY_FILE"; fi; }
+has_mode() { case ",$(echo "$SCAN_MODE" | tr -d ' ')," in *",$1,"*) return 0;; esac; return 1; }
+num() { case "$2" in ''|*[!0-9]*) die "$1 must be a number";; esac; }
 model_config_name() { if [ "$MODEL_CONFIG" = "create" ]; then echo "${AGENT_NAME}-model"; else echo "$MODEL_CONFIG"; fi; }
 
 validate() {
@@ -68,7 +71,16 @@ validate() {
     namespaced) [ "$SCAN_NAMESPACES" != "*" ] || die "RBAC_SCOPE=namespaced needs SCAN_NAMESPACES to list namespaces" ;;
     *) die "RBAC_SCOPE must be cluster or namespaced" ;;
   esac
-  case "$SCAN_MODE" in ondemand|scheduled) ;; *) die "SCAN_MODE must be ondemand or scheduled";; esac
+  local mode
+  for mode in $(csv "$SCAN_MODE"); do
+    case "$mode" in live|scheduled|ondemand) ;; *) die "SCAN_MODE entries must be live, scheduled or ondemand (got $mode)";; esac
+  done
+  case "$ADMISSION" in off|warn|audit|deny) ;; *) die "ADMISSION must be off, warn, audit or deny";; esac
+  [ "$(sev_rank "$ADMISSION_MIN_SEVERITY")" -gt 0 ] || die "ADMISSION_MIN_SEVERITY must be CRITICAL, HIGH, MEDIUM or LOW"
+  case "$WATCH_TRIGGER" in risky|all) ;; *) die "WATCH_TRIGGER must be risky or all";; esac
+  case "$REPORT_STORE" in configmap|off) ;; *) die "REPORT_STORE must be configmap or off";; esac
+  num WATCH_SHARDS "$WATCH_SHARDS"; num WATCH_DEBOUNCE "$WATCH_DEBOUNCE"; num WATCH_BATCH_MAX "$WATCH_BATCH_MAX"
+  num WATCH_MAX_SCANS_PER_HOUR "$WATCH_MAX_SCANS_PER_HOUR"
   case "$TOOLS_HPA" in on|off) ;; *) die "TOOLS_HPA must be on or off";; esac
   case "$TOOLS_REPLICAS" in ''|*[!0-9]*) die "TOOLS_REPLICAS must be a number";; esac
   [ -f "$(policy_path)" ] || die "policy file $POLICY_FILE not found"
@@ -413,7 +425,7 @@ EOF
 }
 
 render_cronjob() {
-  [ "$SCAN_MODE" = "scheduled" ] || return 0
+  has_mode scheduled || return 0
   local task_json
   task_json="$(printf '%s' "$SCAN_TASK" | sed 's/\\/\\\\/g;s/"/\\"/g')"
   # it sits inside sh single quotes below: close, escape and reopen any single quote
@@ -474,7 +486,292 @@ $(labels '            ')
 EOF
 }
 
-render_all() { render_tools; render_model; render_agent; render_cronjob; }
+# Live mode: a small read-only watcher (watcher.py, stdlib Python) that asks the agent
+# about new or changed pods, with prefilter, dedupe, debounce, batching and a rate limit.
+render_watcher() {
+  has_mode live || return 0
+  local W="${AGENT_NAME}-watcher" sum ns
+  sum="$(cksum < "$HERE/watcher.py" | awk '{print $1}')"
+  cat <<EOF
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ${W}
+  namespace: ${KAGENT_NS}
+  labels:
+$(labels '    ')
+---
+# Report store: the watcher writes only to this one ConfigMap.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ${AGENT_NAME}-reports
+  namespace: ${KAGENT_NS}
+  labels:
+$(labels '    ')
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ${W}-reports
+  namespace: ${KAGENT_NS}
+  labels:
+$(labels '    ')
+rules:
+- apiGroups: [""]
+  resources: [configmaps]
+  resourceNames: [${AGENT_NAME}-reports]
+  verbs: [get, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ${W}-reports
+  namespace: ${KAGENT_NS}
+  labels:
+$(labels '    ')
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: ${W}-reports}
+subjects:
+- {kind: ServiceAccount, name: ${W}, namespace: ${KAGENT_NS}}
+EOF
+  local wrules='- apiGroups: [""]
+  resources: [pods]
+  verbs: [get, list, watch]'
+  [ "$EVENTS" = "on" ] && wrules="${wrules}
+- apiGroups: [\"\"]
+  resources: [events]
+  verbs: [create]          # findings as Events on the scanned pods; nothing else is written"
+  if [ "$RBAC_SCOPE" = "cluster" ]; then
+    cat <<EOF
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: ${W}
+  labels:
+$(labels '    ')
+rules:
+${wrules}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: ${W}
+  labels:
+$(labels '    ')
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: ${W}}
+subjects:
+- {kind: ServiceAccount, name: ${W}, namespace: ${KAGENT_NS}}
+EOF
+  else
+    for ns in $(csv "$SCAN_NAMESPACES"); do
+      cat <<EOF
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ${W}
+  namespace: ${ns}
+  labels:
+$(labels '    ')
+rules:
+${wrules}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ${W}
+  namespace: ${ns}
+  labels:
+$(labels '    ')
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: ${W}}
+subjects:
+- {kind: ServiceAccount, name: ${W}, namespace: ${KAGENT_NS}}
+EOF
+    done
+  fi
+  cat <<EOF
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ${W}-script
+  namespace: ${KAGENT_NS}
+  labels:
+$(labels '    ')
+data:
+  watcher.py: |
+$(sed 's/^/    /;s/^ *$//' "$HERE/watcher.py")
+---
+apiVersion: v1
+kind: Service            # headless, required by the StatefulSet; nothing listens
+metadata:
+  name: ${W}
+  namespace: ${KAGENT_NS}
+  labels:
+$(labels '    ')
+spec:
+  clusterIP: None
+  selector: {app.kubernetes.io/name: ${W}}
+---
+# One pod per shard (WATCH_SHARDS); each takes the namespaces whose hash maps to its ordinal.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: ${W}
+  namespace: ${KAGENT_NS}
+  labels:
+$(labels '    ')
+    app.kubernetes.io/name: ${W}
+spec:
+  serviceName: ${W}
+  replicas: ${WATCH_SHARDS}
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels: {app.kubernetes.io/name: ${W}}
+  template:
+    metadata:
+      labels:
+$(labels '        ')
+        app.kubernetes.io/name: ${W}
+      annotations:
+        pod-security-inspector/script-checksum: "${sum}"
+    spec:
+      serviceAccountName: ${W}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+      - name: watcher
+        image: ${WATCH_IMAGE}
+        command: [python3, -u, -I, /app/watcher.py]
+        env:
+        - {name: PYTHONDONTWRITEBYTECODE, value: "1"}
+        - {name: AGENT_NAME, value: "${AGENT_NAME}"}
+        - {name: KAGENT_NS, value: "${KAGENT_NS}"}
+        - {name: A2A_URL, value: "${KAGENT_A2A_URL}/${KAGENT_NS}/${AGENT_NAME}/"}
+        - {name: SCAN_NAMESPACES, value: "${SCAN_NAMESPACES}"}
+        - {name: EXCLUDE_NAMESPACES, value: "${EXCLUDE_NAMESPACES}"}
+        - {name: EXPECTED_INFRA, value: "${EXPECTED_INFRA}"}
+        - {name: WATCH_TRIGGER, value: "${WATCH_TRIGGER}"}
+        - {name: WATCH_INITIAL, value: "${WATCH_INITIAL}"}
+        - {name: WATCH_SKIP_EXPECTED, value: "${WATCH_SKIP_EXPECTED}"}
+        - {name: WATCH_DEBOUNCE, value: "${WATCH_DEBOUNCE}"}
+        - {name: WATCH_BATCH_MAX, value: "${WATCH_BATCH_MAX}"}
+        - {name: WATCH_MAX_SCANS_PER_HOUR, value: "${WATCH_MAX_SCANS_PER_HOUR}"}
+        - {name: WATCH_DEDUPE_TTL, value: "${WATCH_DEDUPE_TTL}"}
+        - {name: WATCH_SHARDS, value: "${WATCH_SHARDS}"}
+        - {name: EVENTS, value: "${EVENTS}"}
+        - {name: REPORT_STORE, value: "${REPORT_STORE}"}
+        - {name: REPORT_CONFIGMAP, value: "${AGENT_NAME}-reports"}
+        - {name: REPORT_HISTORY, value: "${REPORT_HISTORY}"}
+        resources:
+          requests: {cpu: ${WATCH_CPU_REQUEST}, memory: ${WATCH_MEM_REQUEST}}
+          limits: {cpu: ${WATCH_CPU_LIMIT}, memory: ${WATCH_MEM_LIMIT}}
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: {drop: [ALL]}
+        volumeMounts:
+        - {name: script, mountPath: /app, readOnly: true}
+      volumes:
+      - name: script
+        configMap: {name: ${W}-script}
+EOF
+}
+
+# CEL for each policy.conf check that admission can express. Containers = containers +
+# initContainers (ephemeral containers go through a subresource and are not covered).
+admission_cel() {
+  local C='variables.containers'
+  case "$1" in
+    PRIVILEGED) echo "${C}.all(c, !has(c.securityContext) || !has(c.securityContext.privileged) || !c.securityContext.privileged)@@privileged containers are not allowed" ;;
+    HOST_PID) echo "!has(object.spec.hostPID) || !object.spec.hostPID@@hostPID is not allowed" ;;
+    HOST_IPC) echo "!has(object.spec.hostIPC) || !object.spec.hostIPC@@hostIPC is not allowed" ;;
+    HOST_NETWORK) echo "!has(object.spec.hostNetwork) || !object.spec.hostNetwork@@hostNetwork is not allowed" ;;
+    HOSTPATH_ROOT) echo "variables.hostPaths.all(p, p != '/' && !['/proc','/sys','/etc','/root','/boot','/var/lib/kubelet','/var/lib/containerd','/var/lib/docker','/var/log'].exists(d, p == d || p.startsWith(d + '/')))@@hostPath mounts of the host root or system directories are not allowed" ;;
+    RUNTIME_SOCKET) echo "variables.hostPaths.all(p, !(p in ['/var/run/docker.sock','/run/docker.sock','/run/containerd/containerd.sock','/var/run/containerd/containerd.sock','/var/run/crio/crio.sock','/run/k3s/containerd/containerd.sock']))@@container runtime sockets must not be mounted" ;;
+    HOSTPATH_OTHER) echo "size(variables.hostPaths) == 0@@hostPath volumes are not allowed" ;;
+    CAPS_CRITICAL) echo "${C}.all(c, !has(c.securityContext) || !has(c.securityContext.capabilities) || !has(c.securityContext.capabilities.add) || c.securityContext.capabilities.add.all(x, !(x in ['SYS_ADMIN','SYS_MODULE','SYS_PTRACE','SYS_RAWIO','DAC_READ_SEARCH','SYS_BOOT','BPF','PERFMON','ALL'])))@@adding SYS_ADMIN, SYS_MODULE, SYS_PTRACE or similar capabilities is not allowed" ;;
+    CAPS_HIGH) echo "${C}.all(c, !has(c.securityContext) || !has(c.securityContext.capabilities) || !has(c.securityContext.capabilities.add) || c.securityContext.capabilities.add.all(x, !(x in ['NET_ADMIN','NET_RAW','SYS_CHROOT','SETUID','SETGID','DAC_OVERRIDE','CHOWN','FOWNER','MKNOD','SYS_RESOURCE'])))@@adding NET_ADMIN, NET_RAW, SETUID or similar capabilities is not allowed" ;;
+    PRIV_ESCALATION) echo "${C}.all(c, !has(c.securityContext) || !has(c.securityContext.allowPrivilegeEscalation) || !c.securityContext.allowPrivilegeEscalation)@@allowPrivilegeEscalation: true is not allowed" ;;
+    HOST_PORT) echo "${C}.all(c, !has(c.ports) || c.ports.all(p, !has(p.hostPort) || p.hostPort == 0))@@hostPort is not allowed" ;;
+    PROC_UNMASKED) echo "${C}.all(c, !has(c.securityContext) || !has(c.securityContext.procMount) || c.securityContext.procMount != 'Unmasked')@@procMount: Unmasked is not allowed" ;;
+    RUN_AS_ROOT) echo "(!has(object.spec.securityContext) || !has(object.spec.securityContext.runAsUser) || object.spec.securityContext.runAsUser != 0) && ${C}.all(c, !has(c.securityContext) || !has(c.securityContext.runAsUser) || c.securityContext.runAsUser != 0)@@running as UID 0 is not allowed" ;;
+    *) return 1 ;;
+  esac
+}
+
+render_admission() {
+  [ "$ADMISSION" != "off" ] || return 0
+  local min id s en desc cel expr msg action ns n=0 vals=""
+  min="$(sev_rank "$ADMISSION_MIN_SEVERITY")"
+  while IFS='|' read -r id s en desc; do
+    id="$(echo "$id" | tr -d ' ')"; s="$(echo "$s" | tr -d ' ')"; en="$(echo "$en" | tr -d ' ')"
+    case "$id" in ''|\#*) continue;; esac
+    [ "$en" = "on" ] && [ "$(sev_rank "$s")" -ge "$min" ] || continue
+    cel="$(admission_cel "$id")" || continue
+    expr="${cel%%@@*}"; msg="${cel#*@@}"
+    vals="${vals}  - expression: >-
+      ${expr}
+    message: \"[${id}] ${msg} (${AGENT_NAME})\"
+    reason: Forbidden
+"
+    n=$((n + 1))
+  done < "$(policy_path)"
+  [ "$n" -gt 0 ] || { warn "ADMISSION=$ADMISSION but no admission-capable checks are on at $ADMISSION_MIN_SEVERITY+"; return 0; }
+  case "$ADMISSION" in warn) action=Warn;; audit) action=Audit;; deny) action=Deny;; esac
+  local excl="" incl=""
+  for ns in $(csv "$ADMISSION_EXCLUDE_NAMESPACES") $(csv "$EXCLUDE_NAMESPACES"); do excl="${excl}${excl:+, }${ns}"; done
+  if [ "$SCAN_NAMESPACES" != "*" ]; then
+    incl="
+      - {key: kubernetes.io/metadata.name, operator: In, values: [$(join "$SCAN_NAMESPACES")]}"
+  fi
+  cat <<EOF
+---
+# Admission mode (${ADMISSION}): stops or flags risky pods before they start, from the
+# enabled policy.conf checks that CEL can express. The agent still explains the details.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: ${AGENT_NAME}-host-access
+  labels:
+$(labels '    ')
+spec:
+  failurePolicy: Ignore      # a policy error never blocks pods
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: [v1]
+      operations: [CREATE, UPDATE]
+      resources: [pods]
+  variables:
+  - name: containers
+    expression: "object.spec.containers + (has(object.spec.initContainers) ? object.spec.initContainers : [])"
+  - name: hostPaths
+    expression: "has(object.spec.volumes) ? object.spec.volumes.filter(v, has(v.hostPath)).map(v, v.hostPath.path) : []"
+  validations:
+${vals}---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: ${AGENT_NAME}-host-access
+  labels:
+$(labels '    ')
+spec:
+  policyName: ${AGENT_NAME}-host-access
+  validationActions: [${action}]
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+      - {key: kubernetes.io/metadata.name, operator: NotIn, values: [${excl}]}${incl}
+EOF
+}
+
+render_all() { render_tools; render_model; render_agent; render_cronjob; render_watcher; render_admission; }
 
 # ------------------------------------------------------------------ commands
 preflight() {
@@ -525,16 +822,25 @@ cmd_up() {
   k apply -f "$tmp"
   rm -f "$tmp"
   # Remove add-ons that the current options turned off.
-  [ "$SCAN_MODE" = "scheduled" ] || k -n "$KAGENT_NS" delete cronjob "${AGENT_NAME}-scan" --ignore-not-found >/dev/null
+  has_mode scheduled || k -n "$KAGENT_NS" delete cronjob "${AGENT_NAME}-scan" --ignore-not-found >/dev/null
+  if ! has_mode live; then
+    k -n "$KAGENT_NS" delete statefulset,service,configmap,serviceaccount "${AGENT_NAME}-watcher" --ignore-not-found >/dev/null
+    k -n "$KAGENT_NS" delete configmap "${AGENT_NAME}-watcher-script" --ignore-not-found >/dev/null
+    k delete clusterrolebinding,clusterrole "${AGENT_NAME}-watcher" --ignore-not-found >/dev/null
+    delete_roles "${AGENT_NAME}-watcher"; delete_roles "${AGENT_NAME}-watcher-reports"
+  fi
+  [ "$ADMISSION" != "off" ] || k delete validatingadmissionpolicybinding,validatingadmissionpolicy "${AGENT_NAME}-host-access" --ignore-not-found >/dev/null
   [ "$TOOLS_HPA" = "on" ] || k -n "$KAGENT_NS" delete hpa "$TOOLS" --ignore-not-found >/dev/null
   if [ "$TOOLS_REPLICAS" -le 1 ] && [ "$TOOLS_HPA" != "on" ]; then
     k -n "$KAGENT_NS" delete pdb "$TOOLS" --ignore-not-found >/dev/null
   fi
   if [ "$RBAC_SCOPE" = "namespaced" ]; then
-    k delete clusterrolebinding,clusterrole "${AGENT_NAME}-readonly" --ignore-not-found >/dev/null
+    k delete clusterrolebinding,clusterrole "${AGENT_NAME}-readonly" "${AGENT_NAME}-watcher" --ignore-not-found >/dev/null
   else
-    k delete rolebinding,role -A -l "$INSTANCE" --ignore-not-found >/dev/null
+    delete_roles "${AGENT_NAME}-readonly"
+    delete_roles "${AGENT_NAME}-watcher"
   fi
+  has_mode live && k -n "$KAGENT_NS" rollout status "statefulset/${AGENT_NAME}-watcher" --timeout=3m
   k -n "$KAGENT_NS" rollout status "deploy/${TOOLS}" --timeout=3m
   log "waiting for SandboxAgent ${AGENT_NAME} (the first one takes 60-90s for the golden snapshot)"
   if k -n "$KAGENT_NS" wait "sandboxagent/${AGENT_NAME}" --for=condition=Ready --timeout=5m; then
@@ -542,6 +848,17 @@ cmd_up() {
   else
     die "not Ready yet: kubectl -n $KAGENT_NS describe sandboxagent/${AGENT_NAME}; kubectl -n ate-system get pods"
   fi
+}
+
+# Delete namespaced Roles/RoleBindings of this instance with the given name, in any namespace.
+delete_roles() {
+  local kind ns name
+  k get role,rolebinding -A -l "$INSTANCE" --no-headers \
+    -o custom-columns='KIND:.kind,NS:.metadata.namespace,NAME:.metadata.name' 2>/dev/null |
+  while read -r kind ns name; do
+    [ "$name" = "$1" ] || continue
+    k -n "$ns" delete "$(echo "$kind" | tr 'A-Z' 'a-z')" "$name" --ignore-not-found >/dev/null
+  done
 }
 
 cmd_offender() {
@@ -567,11 +884,24 @@ cmd_scan() {
 }
 
 cmd_report() {
-  local job
+  local found=false job key
+  for key in $(k -n "$KAGENT_NS" get configmap "${AGENT_NAME}-reports" -o go-template='{{range $k, $v := .data}}{{$k}}{{"\n"}}{{end}}' 2>/dev/null | grep 'latest.md$' || true); do
+    found=true
+    log "live report ${key} (ConfigMap ${KAGENT_NS}/${AGENT_NAME}-reports)"
+    k -n "$KAGENT_NS" get configmap "${AGENT_NAME}-reports" -o go-template="{{index .data \"${key}\"}}"; echo
+  done
+  if has_mode live; then
+    log "recent findings as Events"
+    k get events -A --field-selector reason=HostAccessRisk --sort-by=.lastTimestamp 2>/dev/null | tail -20 || true
+  fi
   job="$(k -n "$KAGENT_NS" get jobs -l "$INSTANCE" --sort-by=.metadata.creationTimestamp -o name 2>/dev/null | tail -1)"
-  [ -n "$job" ] || die "no scheduled scan has run yet. Set SCAN_MODE=scheduled, or run one now: kubectl -n $KAGENT_NS create job --from=cronjob/${AGENT_NAME}-scan ${AGENT_NAME}-manual"
-  k -n "$KAGENT_NS" logs "$job"
+  if [ -n "$job" ]; then
+    found=true; log "latest scheduled report ($job)"; k -n "$KAGENT_NS" logs "$job"
+  fi
+  $found || die "no report yet. Live mode writes one after the first new or changed risky pod; ./deploy.sh logs shows the watcher"
 }
+
+cmd_logs() { k -n "$KAGENT_NS" logs -f -l "app.kubernetes.io/name=${AGENT_NAME}-watcher" --max-log-requests 20 --tail 50; }
 
 cmd_truth() {
   log "raw pod security fields (compare with the agent's report)"
@@ -582,7 +912,9 @@ cmd_config() {
   local v
   for v in AGENT_NAME KAGENT_NS AGW_NS POLICY_FILE MIN_SEVERITY EXPECTED_INFRA SCAN_NAMESPACES \
            EXCLUDE_NAMESPACES RBAC_SCOPE MODEL_CONFIG MODEL AGW_URL WORKER_POOL TOOLS_IMAGE \
-           TOOLS_REPLICAS TOOLS_HPA TOOLS_HPA_MAX SCAN_MODE SCAN_SCHEDULE SCAN_TASK; do
+           TOOLS_REPLICAS TOOLS_HPA TOOLS_HPA_MAX SCAN_MODE SCAN_SCHEDULE SCAN_TASK WATCH_TRIGGER \
+           WATCH_DEBOUNCE WATCH_BATCH_MAX WATCH_MAX_SCANS_PER_HOUR WATCH_SHARDS EVENTS REPORT_STORE \
+           ADMISSION ADMISSION_MIN_SEVERITY; do
     printf '%-20s %s\n' "$v" "${!v}"
   done
   printf '\nEnabled checks:\n'; render_checks
@@ -591,8 +923,9 @@ cmd_config() {
 cmd_down() {
   log "removing ${AGENT_NAME} and the demo offender"
   k delete --ignore-not-found -f "$HERE/10-demo-offender.yaml"
-  k -n "$KAGENT_NS" delete sandboxagent,remotemcpserver,modelconfig,cronjob,job,hpa,pdb,service,deployment,serviceaccount \
+  k -n "$KAGENT_NS" delete sandboxagent,remotemcpserver,modelconfig,cronjob,job,hpa,pdb,statefulset,service,deployment,configmap,serviceaccount \
     -l "$INSTANCE" --ignore-not-found
+  k delete validatingadmissionpolicybinding,validatingadmissionpolicy -l "$INSTANCE" --ignore-not-found
   k delete clusterrolebinding,clusterrole -l "$INSTANCE" --ignore-not-found
   k delete rolebinding,role -A -l "$INSTANCE" --ignore-not-found
 }
@@ -602,6 +935,7 @@ case "${1:-help}" in
   offender) cmd_offender ;;
   scan) shift; cmd_scan "$@" ;;
   report) cmd_report ;;
+  logs) cmd_logs ;;
   truth) cmd_truth ;;
   render) shift; cmd_render "${1:-}" ;;
   config) validate; cmd_config ;;
