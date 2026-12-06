@@ -34,6 +34,8 @@ export OPENAI_API_KEY=sk-...
 
 # Example plugins
 ./agentpocctl example list
+./agentpocctl example hello up        # minimal Agent on Agent Gateway
+./agentpocctl example hello ask       # one A2A message end to end
 ./agentpocctl example pod-security up
 ./agentpocctl example pod-security offender
 ./agentpocctl example pod-security scan

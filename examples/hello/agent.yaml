@@ -1,0 +1,20 @@
+# Smallest end-to-end test of the install: a kagent 1.0 Agent with no tools, on the
+# kagent-default Harness (an Agent Substrate gVisor actor), using the ModelConfig that
+# install.sh points at Agent Gateway. Every model call goes agent -> Substrate egress ->
+# Agent Gateway -> LLM, so one question exercises the whole path (and one trace shows it).
+apiVersion: api.kagent.dev/v1alpha3
+kind: Agent
+metadata:
+  name: hello
+  namespace: kagent
+  labels: {app.kubernetes.io/part-of: kagent-local}
+spec:
+  harnessRef:
+    name: kagent-default
+  template:
+    inline:
+      description: Minimal test agent for the local kagent + Substrate + Agent Gateway install
+      modelConfig:
+        name: agentgateway-model
+      systemPrompt: |
+        You are a test agent. Answer in one short sentence.
