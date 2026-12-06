@@ -14,7 +14,7 @@ set -Eeuo pipefail
 # ----------------------------- pinned versions -------------------------------
 # Override any of these through the environment, e.g. KAGENT_VERSION=1.0.2 ./install.sh
 # Checked against upstream docs on 2026-12-05.
-INSTALLER_REV="2026-12-06.5"   # bumped on every change; printed at start and by 'agentpocctl version'
+INSTALLER_REV="2026-12-06.9"   # bumped on every change; printed at start and by 'agentpocctl version'
 : "${KAGENT_VERSION:=1.0.1}"                 # kagent CLI + charts (kagent.dev/docs/kagent/latest/setup/installation)
 : "${NODE_IMAGE:=docker.io/kindest/node:v1.37.0}" # `container cluster` defaults to v1.35.x; kagent 1.0 / Substrate 1.0 need 1.37+
 : "${MIN_CONTAINER_VERSION:=1.7.1}"          # apple/container with the `container cluster` command (renamed from `k8s`)
@@ -73,6 +73,7 @@ NFS_MOUNT_OPTIONS="nfsvers=3,tcp,hard,nolock"
 NFS_CONTROLLER_REPLICAS=1
 AGENTGATEWAY=false         # forced on whenever kagent or a local LLM is installed: models are only reached through it
 MODEL=""                   # model name the gateway serves; defaults per provider
+LOCKDOWN_NAMESPACES=""     # namespaces that get the egress NetworkPolicy (default: kagent); never ate-system
 EGRESS_LOCKDOWN="on"       # on | off: NetworkPolicies so kagent/Substrate pods can only reach models via the gateway
 TARGET_ARCH=""             # arm64 | amd64, detected from the nodes (Apple container: always arm64)
 MODEL_SET=false
@@ -80,6 +81,18 @@ TRACING=false              # OTel Collector + a trace backend; kagent, sandbox r
 TRACING_BACKEND="jaeger"   # jaeger | tempo (Tempo + Grafana) | otlp (your own OTLP endpoint)
 OTLP_ENDPOINT=""           # otlp: where the collector exports, e.g. http://collector.example:4317
 COLLECTOR_CONFIG_FILE=""   # replace the generated OTel Collector config entirely
+EXTRA_PROVIDERS=""         # hosted providers added next to the main model: anthropic and/or openai
+ANTHROPIC_MODEL="claude-sonnet-5-5"   # model for the extra anthropic ModelConfig
+OPENAI_MODEL="gpt-5.4-nano"           # model for the extra openai ModelConfig
+ANTHROPIC_AUTH="secret"    # secret: API key in a Secret in agentgateway-system
+                           # wif:    no key at all; claude-key-broker trades the pod's K8s identity for
+                           #         short-lived Claude tokens (Workload Identity Federation)
+                           # file:   claude-key-broker reads a key from a mounted file (Vault Agent,
+                           #         Secrets Store CSI, ...), never from a Kubernetes Secret
+ANTHROPIC_KEY_VOLUME=""    # file: YAML of one pod volume named claude-key that holds the file api-key
+BROKER_IMAGE="python:3.13-alpine"   # claude-key-broker runtime (stock image; the script is a ConfigMap)
+BROKER_REPLICAS=2
+WIF_TOKEN_LIFETIME=600     # informational: set the same token_lifetime_seconds on the federation rule
 GATEWAY_BACKEND_FILE=""    # your own AgentgatewayBackend named "models" (any provider agentgateway supports)
 ADDONS=""                  # extra manifests / scripts applied after install (files or directories)
 RENDER_DIR=""              # also write every generated manifest here (GitOps / review)
@@ -131,7 +144,8 @@ CNI CNI_MANIFEST SHARED_IMAGE_STORE REGISTRY_MODE REGISTRY_URL REGISTRY_PORT
 INSTALL_KAGENT KAGENT_VERSION PROVIDER MODEL LLM LLM_MODEL LLM_URL LLM_HOST_IP LLM_PVC_SIZE
 STORAGE_CLASS STORAGE STORAGE_DEFAULT BLOCK_CLASS FILE_CLASS NFS_SERVER NFS_SHARE NFS_HOST_PATH NFS_MOUNT_OPTIONS
 NFS_CONTROLLER_REPLICAS VALUES_CSI_NFS HOSTPATH_CSI_VERSION SNAPSHOTTER_VERSION CSI_NFS_CHART_VERSION
-GATEWAY_BACKEND_FILE EGRESS_LOCKDOWN TRACING TRACING_BACKEND OTLP_ENDPOINT COLLECTOR_CONFIG_FILE
+GATEWAY_BACKEND_FILE EXTRA_PROVIDERS ANTHROPIC_MODEL OPENAI_MODEL ANTHROPIC_AUTH ANTHROPIC_KEY_VOLUME BROKER_IMAGE BROKER_REPLICAS
+ANTHROPIC_FEDERATION_RULE_ID ANTHROPIC_ORGANIZATION_ID ANTHROPIC_SERVICE_ACCOUNT_ID ANTHROPIC_WORKSPACE_ID EGRESS_LOCKDOWN LOCKDOWN_NAMESPACES TRACING TRACING_BACKEND OTLP_ENDPOINT COLLECTOR_CONFIG_FILE
 CERT_MANAGER TRUST_MANAGER PKI ADDONS RENDER_DIR
 WORKERPOOL_REPLICAS GATEWAY_REPLICAS COLLECTOR_REPLICAS OLLAMA_REPLICAS OLLAMA_CPU OLLAMA_MEMORY
 OLLAMA_CPU_LIMIT OLLAMA_MEMORY_LIMIT COLLECTOR_CPU COLLECTOR_MEMORY COLLECTOR_MEMORY_LIMIT JAEGER_MEMORY_LIMIT
@@ -194,6 +208,7 @@ USAGE
 COMMANDS
   install          (default) preflight, then install everything selected by flags
   preflight        only check the current kubecontext and print what is missing
+  wif-info         print the issuer, JWKS and rule values to register for --anthropic-auth wif
   push-image IMG   copy the linux/arm64 variant of an image into the local registry
                    with the `container` CLI (prints the name to use in pod specs)
   check-images [IMG...]  check that images have a variant for the cluster's CPU
@@ -274,6 +289,18 @@ STORAGE
 GATEWAY / CERTS / PKI
   Agent Gateway is always installed with kagent or --llm: every ModelConfig points at
   it, and it is the only path from the cluster to a model.
+  --add-provider P[=MODEL] also offer a hosted model next to the main one (repeatable):
+                           anthropic (ANTHROPIC_API_KEY, default claude-sonnet-5-5) or
+                           openai (OPENAI_API_KEY, default gpt-5.4-nano). Adds backend P,
+                           route /P on Agent Gateway and ModelConfig kagent/P, which agents
+                           pick by name. The key is stored only in agentgateway-system.
+  --anthropic-auth secret|wif|file   how the gateway authenticates to Claude (default secret):
+                           wif  = no static key; claude-key-broker exchanges its service-account
+                                  JWT for short-lived Claude tokens (needs ANTHROPIC_FEDERATION_RULE_ID,
+                                  ANTHROPIC_ORGANIZATION_ID, ANTHROPIC_SERVICE_ACCOUNT_ID,
+                                  optional ANTHROPIC_WORKSPACE_ID; run 'install.sh wif-info' first)
+                           file = claude-key-broker reads the key from --anthropic-key-volume FILE
+                                  (e.g. Secrets Store CSI + Vault/OpenBao), no Kubernetes Secret
   --gateway-backend FILE   your own AgentgatewayBackend named "models" in
                            agentgateway-system (any provider agentgateway supports:
                            Bedrock, Vertex, Azure OpenAI, ...); needs --model
@@ -387,7 +414,7 @@ parse_args() {
   done
   if [ $# -gt 0 ]; then
     case "$1" in
-      install|preflight|models|verify|verify-storage) CMD="$1"; shift;;
+      install|preflight|models|verify|verify-storage|wif-info) CMD="$1"; shift;;
       check-images) CMD="check-images"; shift; CHECK_IMAGES="$*"; set --;;
       push-image) CMD="push-image"; shift; PUSH_IMAGE="${1:-}"; [ -n "$PUSH_IMAGE" ] || die "push-image needs an image"; shift;;
     esac
@@ -411,6 +438,15 @@ parse_args() {
       --cni-manifest) CNI_MANIFEST="$2"; shift;;
       --llm-url) LLM_URL="$2"; shift;;
       --gateway-backend) GATEWAY_BACKEND_FILE="$2"; shift;;
+      --anthropic-auth)
+        case "$2" in secret|wif|file) ANTHROPIC_AUTH="$2";; *) die "--anthropic-auth: secret, wif or file";; esac
+        shift;;
+      --anthropic-key-volume) ANTHROPIC_KEY_VOLUME="$2"; ANTHROPIC_AUTH="file"; shift;;
+      --add-provider)
+        case "${2%%=*}" in anthropic|openai) ;; *) die "--add-provider: anthropic or openai";; esac
+        EXTRA_PROVIDERS="${EXTRA_PROVIDERS:+$EXTRA_PROVIDERS }${2%%=*}"
+        case "$2" in anthropic=*) ANTHROPIC_MODEL="${2#*=}";; openai=*) OPENAI_MODEL="${2#*=}";; esac
+        shift;;
       --tracing-backend) TRACING=true; TRACING_BACKEND="$2"; shift;;
       --otlp-endpoint) OTLP_ENDPOINT="$2"; shift;;
       --collector-config) COLLECTOR_CONFIG_FILE="$2"; shift;;
@@ -1529,7 +1565,14 @@ apply_egress_lockdown() {
 "; fi
   done
 
-  for ns in "$KAGENT_NS" ate-system; do
+  # Only the kagent namespace. ate-system is Substrate's own: it ships its NetworkPolicies,
+  # and sandboxed agents leave only through atenet-egress, which is default-deny and allows
+  # just what kagent derives from ModelConfigs (the gateway) plus EgressPolicies. A blanket
+  # policy there also restricted ate-controller, atelet, rustfs and postgres.
+  if ! $DRY_RUN && kubectl -n ate-system get networkpolicy models-via-agentgateway-only >/dev/null 2>&1; then
+    kubectl -n ate-system delete networkpolicy models-via-agentgateway-only >/dev/null && ok "removed the old ate-system policy (Substrate's atenet-egress enforces this there)"
+  fi
+  for ns in ${LOCKDOWN_NAMESPACES:-$KAGENT_NS}; do
     if ! $DRY_RUN && ! kubectl get ns "$ns" >/dev/null 2>&1; then continue; fi
     kapply <<EOF
 apiVersion: networking.k8s.io/v1
@@ -1568,6 +1611,30 @@ spec:
         matchLabels: {kubernetes.io/metadata.name: ${AGW_NS}}
 EOF
     ok "${LLM_NS}: the in-cluster LLM accepts traffic only from ${AGW_NS}"
+  fi
+  # Cilium doesn't let ipBlock rules select cluster nodes (its default
+  # policy-cidr-match-mode), and the API server runs on the control-plane node, so the
+  # policy above would cut the kagent controller and Substrate off from the API server
+  # (kagent UI: "Could not load model configurations: the operation timed out").
+  # Allow it by entity; Cilium adds this to the NetworkPolicy's allows.
+  if kubectl get crd ciliumnetworkpolicies.cilium.io >/dev/null 2>&1 || { $DRY_RUN && [ "$CNI" = "cilium" ]; }; then
+    if ! $DRY_RUN; then kubectl -n ate-system delete ciliumnetworkpolicy allow-kube-apiserver --ignore-not-found >/dev/null 2>&1 || true; fi
+    for ns in ${LOCKDOWN_NAMESPACES:-$KAGENT_NS}; do
+      if ! $DRY_RUN && ! kubectl get ns "$ns" >/dev/null 2>&1; then continue; fi
+      kapply >/dev/null <<EOF
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: allow-kube-apiserver
+  namespace: ${ns}
+  labels: {app.kubernetes.io/part-of: kagent-local}
+spec:
+  endpointSelector: {}
+  egress:
+  - toEntities: [kube-apiserver]
+EOF
+    done
+    ok "Cilium: kagent pods may reach the API server (toEntities kube-apiserver)"
   fi
   if ! $DRY_RUN && ! kubectl -n kube-system get ds cilium >/dev/null 2>&1; then
     warn "no Cilium found: the bundled kindnet may not enforce NetworkPolicy. './install.sh verify' shows"
@@ -1831,11 +1898,280 @@ EOF
   fi
   # Report (don't change) any other ModelConfig that bypasses the gateway.
   if ! $DRY_RUN; then
-    kubectl get "$mc" -A -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name}{" "}{.spec.provider}{" "}{.spec.openAI.baseUrl}{"\n"}{end}' 2>/dev/null \
+    kubectl get "$mc" -A -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name}{" "}{.spec.provider}{" "}{.spec.openAI.baseUrl}{.spec.anthropic.baseUrl}{"\n"}{end}' 2>/dev/null \
       | while read -r name prov url; do
-          case "$url" in "$AGW_URL"*) ;; *) warn "ModelConfig ${name} (${prov}) does not use Agent Gateway${url:+ (${url})}";; esac
+          case "$url" in "${AGW_URL%/v1}"*) ;; *) warn "ModelConfig ${name} (${prov}) does not use Agent Gateway${url:+ (${url})}";; esac
         done
   fi
+}
+
+
+# Extra hosted providers next to the main model, each on its own gateway path, so one
+# cluster can offer e.g. local qwen3 (ModelConfig agentgateway-model) and Claude
+# (ModelConfig anthropic). agentgateway rewrites a custom path to the provider's native
+# endpoint: /anthropic -> Anthropic Messages, /openai -> OpenAI Chat Completions.
+# The provider key lives only in agentgateway-system; kagent gets a placeholder.
+# claude-key-broker: holds the Claude credential in memory only (see components/claude-key-broker).
+deploy_claude_key_broker() {
+  local src="${SCRIPT_DIR}/components/claude-key-broker/broker.py" vol="" automount=true
+  [ -f "$src" ] || die "missing $src"
+  case "$ANTHROPIC_AUTH" in
+    wif)
+      local v miss=""
+      for v in ANTHROPIC_FEDERATION_RULE_ID ANTHROPIC_ORGANIZATION_ID ANTHROPIC_SERVICE_ACCOUNT_ID; do
+        [ -n "${!v:-}" ] || miss="$miss $v"
+      done
+      [ -z "$miss" ] || $DRY_RUN || die "--anthropic-auth wif needs:${miss} (register the cluster first: ./install.sh wif-info)"
+      ;;
+    file)
+      [ -n "$ANTHROPIC_KEY_VOLUME" ] && [ -f "$ANTHROPIC_KEY_VOLUME" ] \
+        || die "--anthropic-auth file needs --anthropic-key-volume FILE (one pod volume named claude-key)"
+      grep -q '^name: *claude-key *$' "$ANTHROPIC_KEY_VOLUME" || die "$ANTHROPIC_KEY_VOLUME: the volume must be named claude-key"
+      vol=$(sed '1s/^/      - /; 2,$s/^/        /' "$ANTHROPIC_KEY_VOLUME")
+      automount=false;;
+  esac
+  log "claude-key-broker (${ANTHROPIC_AUTH}): the Claude credential stays in its memory, no Secret"
+  if $DRY_RUN; then echo "  [dry-run] configmap ${AGW_NS}/claude-key-broker from $src"
+  else
+    kubectl -n "$AGW_NS" create configmap claude-key-broker --from-file=broker.py="$src" \
+      --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  fi
+  kapply >/dev/null <<EOF
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: claude-key-broker
+  namespace: ${AGW_NS}
+  labels: {app.kubernetes.io/part-of: kagent-local}
+automountServiceAccountToken: ${automount}
+EOF
+  if [ "$ANTHROPIC_AUTH" = wif ]; then
+    # only permission: mint fresh JWTs for itself (audience api.anthropic.com), one per exchange
+    kapply >/dev/null <<EOF
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: claude-key-broker
+  namespace: ${AGW_NS}
+  labels: {app.kubernetes.io/part-of: kagent-local}
+rules:
+- apiGroups: [""]
+  resources: [serviceaccounts/token]
+  resourceNames: [claude-key-broker]
+  verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: claude-key-broker
+  namespace: ${AGW_NS}
+  labels: {app.kubernetes.io/part-of: kagent-local}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: claude-key-broker}
+subjects:
+- kind: ServiceAccount
+  name: claude-key-broker
+  namespace: ${AGW_NS}
+EOF
+  fi
+  kapply >/dev/null <<EOF
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: claude-key-broker
+  namespace: ${AGW_NS}
+  labels: {app: claude-key-broker, app.kubernetes.io/part-of: kagent-local}
+spec:
+  replicas: ${BROKER_REPLICAS}
+  selector: {matchLabels: {app: claude-key-broker}}
+  template:
+    metadata:
+      labels: {app: claude-key-broker}
+      annotations: {kagent-local/broker-script: "$( (cksum < "$src" 2>/dev/null || echo 0) | cut -d' ' -f1)"}
+    spec:
+      serviceAccountName: claude-key-broker
+      automountServiceAccountToken: ${automount}
+      securityContext: {runAsNonRoot: true, runAsUser: 65534, seccompProfile: {type: RuntimeDefault}}
+      containers:
+      - name: broker
+        image: ${BROKER_IMAGE}
+        command: [python3, -u, /app/broker.py]
+        env:
+        - {name: BROKER_MODE, value: "${ANTHROPIC_AUTH}"}
+        - {name: SERVICE_ACCOUNT, value: claude-key-broker}
+        - {name: JWT_TTL, value: "${WIF_TOKEN_LIFETIME}"}
+        - {name: ANTHROPIC_FEDERATION_RULE_ID, value: "${ANTHROPIC_FEDERATION_RULE_ID:-}"}
+        - {name: ANTHROPIC_ORGANIZATION_ID, value: "${ANTHROPIC_ORGANIZATION_ID:-}"}
+        - {name: ANTHROPIC_SERVICE_ACCOUNT_ID, value: "${ANTHROPIC_SERVICE_ACCOUNT_ID:-}"}
+        - {name: ANTHROPIC_WORKSPACE_ID, value: "${ANTHROPIC_WORKSPACE_ID:-}"}
+        - {name: KEY_FILE, value: /var/run/claude-key/api-key}
+        ports: [{name: http, containerPort: 8080}]
+        readinessProbe: {httpGet: {path: /readyz, port: http}, periodSeconds: 10}
+        resources: {requests: {cpu: 20m, memory: 32Mi}, limits: {memory: 128Mi}}
+        securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+        volumeMounts:
+        - {name: app, mountPath: /app}
+${vol:+        - {name: claude-key, mountPath: /var/run/claude-key, readOnly: true\}}
+      volumes:
+      - name: app
+        configMap: {name: claude-key-broker}
+${vol}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: claude-key-broker
+  namespace: ${AGW_NS}
+  labels: {app.kubernetes.io/part-of: kagent-local}
+spec:
+  selector: {app: claude-key-broker}
+  ports: [{name: http, port: 8080, targetPort: http}]
+---
+# only pods in ${AGW_NS} (the gateway) may call the broker
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: claude-key-broker
+  namespace: ${AGW_NS}
+  labels: {app.kubernetes.io/part-of: kagent-local}
+spec:
+  podSelector: {matchLabels: {app: claude-key-broker}}
+  policyTypes: [Ingress]
+  ingress:
+  - from: [{podSelector: {}}]
+    ports: [{port: 8080}]
+EOF
+  ok "claude-key-broker deployed (${BROKER_REPLICAS} replicas, image ${BROKER_IMAGE})"
+}
+
+# Values to register this cluster as a Workload Identity Federation issuer for Claude.
+wif_info() {
+  local iss jwks
+  iss=$(kubectl get --raw /.well-known/openid-configuration 2>/dev/null | sed -n 's/.*"issuer":"\([^"]*\)".*/\1/p')
+  jwks=$(kubectl get --raw /openid/v1/jwks 2>/dev/null) || die "can't read /openid/v1/jwks from the current kubecontext"
+  cat <<EOF
+Register this cluster in the Claude Console: Workload identity > Connect workload > Kubernetes
+(https://platform.claude.com/keys/workload-identity). Admin role needed; done once.
+
+1. Federation issuer (JWKS source: inline, since the issuer isn't public)
+   issuer_url: ${iss:-<see kubectl get --raw /.well-known/openid-configuration>}
+   keys: the "keys" array of:
+${jwks}
+
+2. Service account: e.g. kagent-local-gateway (add it to the workspace the tokens should bill to)
+
+3. Federation rule
+   subject_prefix: system:serviceaccount:${AGW_NS}:claude-key-broker   (exact, no *)
+   audience:       https://api.anthropic.com
+   oauth_scope:    workspace:inference (or workspace:developer)
+   token_lifetime_seconds: ${WIF_TOKEN_LIFETIME}
+
+Then put the IDs (not secrets) in your config.env and rerun:
+   ANTHROPIC_AUTH=wif
+   ANTHROPIC_ORGANIZATION_ID=...    ANTHROPIC_SERVICE_ACCOUNT_ID=svac_...
+   ANTHROPIC_FEDERATION_RULE_ID=fdrl_...   ANTHROPIC_WORKSPACE_ID=wrkspc_... (if the rule spans workspaces)
+   ./agentpocctl install --add-provider anthropic
+
+When the cluster's service-account signing key changes (cluster rebuild/upgrade), rerun
+wif-info and update the issuer's inline keys.
+EOF
+}
+
+add_extra_providers() {
+  [ -n "$EXTRA_PROVIDERS" ] || return 0
+  local p keyvar key model secret kprov cfg mc
+  for p in $EXTRA_PROVIDERS; do
+    case "$p" in
+      anthropic) keyvar=ANTHROPIC_API_KEY; key="${ANTHROPIC_API_KEY:-}"; model="$ANTHROPIC_MODEL"; kprov=Anthropic; cfg=anthropic;;
+      openai)    keyvar=OPENAI_API_KEY;    key="${OPENAI_API_KEY:-}";    model="$OPENAI_MODEL";    kprov=OpenAI;    cfg=openAI;;
+    esac
+    log "Extra provider ${p}: ${model} via ${AGW_URL%/v1}/${p}"
+    secret="${p}-secret"
+    if [ "$p" = anthropic ] && [ "$ANTHROPIC_AUTH" != secret ]; then
+      deploy_claude_key_broker
+      kapply >/dev/null <<EOF
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayBackend
+metadata:
+  name: ${p}
+  namespace: ${AGW_NS}
+  labels: {app.kubernetes.io/part-of: kagent-local}
+spec:
+  ai:
+    provider:
+      ${p}:
+        model: "${model}"
+      # claude-key-broker adds the credential and forwards to api.anthropic.com over TLS
+      host: claude-key-broker.${AGW_NS}.svc.cluster.local
+      port: 8080
+EOF
+      # a key left from --anthropic-auth secret must not linger in a native Secret
+      run kubectl -n "$AGW_NS" delete secret "$secret" --ignore-not-found >/dev/null
+    else
+      [ -n "$key" ] || die "export ${keyvar} first (it is stored only in ${AGW_NS})"
+      if $DRY_RUN; then echo "  [dry-run] secret ${AGW_NS}/${secret} (Authorization: \$${keyvar})"
+      else
+        kubectl create secret generic "$secret" -n "$AGW_NS" --from-literal=Authorization="$key" \
+          --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+      fi
+      if [ "$p" = anthropic ]; then run kubectl -n "$AGW_NS" delete deploy,svc claude-key-broker --ignore-not-found >/dev/null; fi
+      kapply >/dev/null <<EOF
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayBackend
+metadata:
+  name: ${p}
+  namespace: ${AGW_NS}
+  labels: {app.kubernetes.io/part-of: kagent-local}
+spec:
+  ai:
+    provider:
+      ${p}:
+        model: "${model}"
+  policies:
+    auth:
+      secretRef:
+        name: ${secret}
+EOF
+    fi
+    kapply >/dev/null <<EOF
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: ${p}
+  namespace: ${AGW_NS}
+  labels: {app.kubernetes.io/part-of: kagent-local}
+spec:
+  parentRefs:
+  - name: agentgateway-proxy
+    namespace: ${AGW_NS}
+  rules:
+  - matches:
+    - path: {type: PathPrefix, value: /${p}}
+    backendRefs:
+    - name: ${p}
+      namespace: ${AGW_NS}
+      group: agentgateway.dev
+      kind: AgentgatewayBackend
+EOF
+    ok "gateway: backend + route /${p} -> ${p} ${model}"
+    if $INSTALL_KAGENT || have_kagent_api || $DRY_RUN; then
+      kapply >/dev/null <<EOF
+apiVersion: $(kagent_api)
+kind: ModelConfig
+metadata:
+  name: ${p}
+  namespace: ${KAGENT_NS}
+  labels: {app.kubernetes.io/part-of: kagent-local}
+spec:
+  provider: ${kprov}
+  model: "${model}"
+  apiKeySecret: agentgateway-client-key   # placeholder; the gateway injects the real key
+  apiKeySecretKey: API_KEY
+  ${cfg}:
+    baseUrl: "${AGW_URL%/v1}/${p}"
+EOF
+      ok "ModelConfig ${KAGENT_NS}/${p} (${kprov} ${model}) -> Agent Gateway"
+    fi
+  done
 }
 
 # ----------------------------- add-ons ---------------------------------------
@@ -2157,10 +2493,14 @@ verify_model_path() {
   body="{\\\"model\\\":\\\"${MODEL}\\\",\\\"max_tokens\\\":5,\\\"messages\\\":[{\\\"role\\\":\\\"user\\\",\\\"content\\\":\\\"Reply with OK\\\"}]}"
   host_ip=$(kubectl -n "$LLM_NS" get endpointslice llm-host -o jsonpath='{.endpoints[0].addresses[0]}' 2>/dev/null || true)
   local llm_port; llm_port=$(kubectl -n "$LLM_NS" get svc llm -o jsonpath='{.spec.ports[0].port}' 2>/dev/null || echo "$LLM_SVC_PORT")
-  # ate-system is where Substrate's egress gateway sends sandbox traffic from; kagent is
-  # where non-sandboxed agents run.
-  for ns in ate-system "$KAGENT_NS"; do
+  # kagent is where the controller and non-sandboxed pods run (our NetworkPolicy);
+  # sandboxed agents are checked through Substrate's egress-gateway denials below.
+  for ns in ${LOCKDOWN_NAMESPACES:-$KAGENT_NS}; do
     kubectl get ns "$ns" >/dev/null 2>&1 || continue
+    # The lockdown must not cut pods off from the API server (kagent controller, Substrate).
+    code=$(probe "$ns" "curl -sk -o /dev/null -w '%{http_code}' -m 5 https://kubernetes.default.svc/version")
+    case "$code" in 000|"") bad "${ns} -> Kubernetes API server: no answer (the egress policy blocks it; kagent UI will time out)"; fails=1;;
+      *) ok "${ns} -> Kubernetes API server: reachable (HTTP ${code})";; esac
     code=$(probe "$ns" "curl -s -o /dev/null -w '%{http_code}' -m 120 -H 'Content-Type: application/json' -H 'Authorization: Bearer ${GATEWAY_CLIENT_KEY}' -d \"${body}\" ${AGW_URL}/chat/completions")
     if [ "$code" = "200" ]; then ok "${ns} -> Agent Gateway -> ${MODEL}: HTTP 200"
     else bad "${ns} -> Agent Gateway: HTTP ${code:-no answer}"; fails=1; fi
@@ -2240,7 +2580,7 @@ EOF
   [ -n "$STORAGE_CLASS" ] && echo "  Storage:        PVCs use StorageClass ${STORAGE_CLASS}$( [ "$STORAGE" != none ] && echo " (Mac provisioner: ${STORAGE})")"
   [ -n "$CONFIG_FILES" ] && echo "  Config:         ${CONFIG_FILES}"
   [ -n "$RENDER_DIR" ] && echo "  Manifests:      ${RENDER_DIR}"
-  [ "$EGRESS_LOCKDOWN" = "on" ] && $INSTALL_KAGENT && echo "  Egress:         kagent + ate-system pods can't reach models except through Agent Gateway (./install.sh verify)"
+  [ "$EGRESS_LOCKDOWN" = "on" ] && $INSTALL_KAGENT && echo "  Egress:         ${LOCKDOWN_NAMESPACES:-$KAGENT_NS} pods (NetworkPolicy) and sandboxed agents (Substrate egress) reach models only through Agent Gateway (agentpocctl verify)"
   [ "$PKI" = "cert-manager" ] && echo "  PKI:            ClusterIssuer local-intermediate-ca (leafs), local-root-ca (new intermediates)"
   [ "$PKI" = "step-ca" ] && echo "  PKI:            step-ca in namespace step-ca"
   $INSTALL_KAGENT || return 0
@@ -2262,6 +2602,7 @@ main() {
                   check_images $CHECK_IMAGES; [ "$ARCH_FAIL" -eq 0 ] || exit 1; return;;
     verify) $MODEL_SET || MODEL=""; check_images; verify_model_path || exit 1; verify_storage || exit 1; [ "$ARCH_FAIL" -eq 0 ] || exit 1; return;;
     verify-storage) verify_storage || exit 1; return;;
+    wif-info) wif_info; return;;
   esac
 
   check_host
@@ -2290,6 +2631,7 @@ main() {
   $AGENTGATEWAY && install_agentgateway
   if $INSTALL_KAGENT; then install_kagent; fi
   if $INSTALL_KAGENT || have_kagent_api; then configure_kagent_model; fi
+  if $AGENTGATEWAY; then add_extra_providers; fi
   apply_egress_lockdown
   run_addons
   if $INSTALL_KAGENT && ! $DRY_RUN; then

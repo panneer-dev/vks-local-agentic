@@ -1,0 +1,6 @@
+name: claude-key
+csi:
+  driver: secrets-store.csi.k8s.io
+  readOnly: true
+  volumeAttributes:
+    secretProviderClass: claude-key

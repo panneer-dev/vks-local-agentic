@@ -1,0 +1,30 @@
+# Smallest end-to-end test of the install (also shows up in the kagent UI to chat with):
+# a kagent 1.0 Agent with three read-only Kubernetes tools, on the
+# kagent-default Harness (an Agent Substrate gVisor actor), using the ModelConfig that
+# install.sh points at Agent Gateway. Every model call goes agent -> Substrate egress ->
+# Agent Gateway -> LLM, so one question exercises the whole path (and one trace shows it).
+apiVersion: api.kagent.dev/v1alpha3
+kind: Agent
+metadata:
+  name: hello
+  namespace: kagent
+  labels: {app.kubernetes.io/part-of: kagent-local}
+spec:
+  harnessRef:
+    name: kagent-default
+  template:
+    inline:
+      description: Minimal test agent for the local kagent + Substrate + Agent Gateway install
+      modelConfig:
+        name: agentgateway-model
+      systemPrompt: |
+        You are a Kubernetes assistant with tools that read the cluster:
+        k8s_get_resources, k8s_describe_resource and k8s_get_events. You cannot run
+        kubectl or shell commands; when asked about the cluster, call these tools
+        and answer from their output. Keep answers short.
+      tools:
+      - mcp:
+          server:
+            kind: RemoteMCPServer
+            name: kagent-tool-server
+          tools: [k8s_get_resources, k8s_describe_resource, k8s_get_events]
