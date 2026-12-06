@@ -1,0 +1,21 @@
+# Sample add-on: autoscale the Agent Gateway proxy between 2 and 6 replicas on CPU.
+# Needs metrics-server in the cluster. Apply with: ./install.sh --addon addons/examples
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: agentgateway-proxy
+  namespace: agentgateway-system
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: agentgateway-proxy
+  minReplicas: 2
+  maxReplicas: 6
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70

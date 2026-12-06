@@ -1,29 +1,42 @@
 # vks-local-agentic
 
-One script, [`install.sh`](install.sh), that sets up **kagent with Agent Substrate** on a
-Kubernetes cluster on an Apple silicon Mac running **Apple's `container` runtime**
-(`container cluster`, one lightweight VM per node), with **Agent Gateway as
-the only path from agents to models**, plus optional local LLM (Ollama), end-to-end
-tracing, cert-manager/trust-manager and a local PKI with intermediate CAs.
+Sets up **kagent with Agent Substrate** on a Kubernetes cluster on an Apple silicon Mac
+running **Apple's `container` runtime** (`container cluster`, one lightweight VM per node),
+with **Agent Gateway as the only path from agents to models**, plus optional local LLM,
+end-to-end tracing, cert-manager/trust-manager and a local PKI with intermediate CAs.
+
+- [`agentpocctl`](agentpocctl) is the single entry point: install, checks, status and the
+  example plugins.
+- [`install.sh`](install.sh) is the engine behind `agentpocctl install`; you can also run it
+  directly with the same flags.
 
 It installs into **the cluster your current kubecontext points at** by default, and checks
 that cluster first. Pass `--create-cluster` to have it run `container cluster create` for you.
+Every component is optional and swappable through flags, a config file or a profile.
 
 ## Quick start
 
 ```bash
-# New Apple container cluster, kagent + Substrate, Ollama on the Mac (Metal GPU), tracing on
-./install.sh --create-cluster --llm host --llm-model qwen3:8b --tracing
+# New Apple container cluster, Ollama on the Mac (Metal GPU), Jaeger tracing, local registry
+./agentpocctl --profile local-dev install
 
 # Existing cluster from the current kubecontext, OpenAI through Agent Gateway, local PKI
 export OPENAI_API_KEY=sk-...
-./install.sh --pki cert-manager
+./agentpocctl install --pki cert-manager
 
-# Just check whether the current cluster can run Agent Substrate
-./install.sh preflight
+# Your own settings: start from the documented example, then install
+./agentpocctl config init          # writes config.env (picked up automatically)
+./agentpocctl install
 
-# After install: arm64 image check + model path (gateway works, direct paths blocked) + traces
-./install.sh verify
+./agentpocctl preflight            # can the current cluster run Agent Substrate?
+./agentpocctl verify               # gateway path works, direct paths blocked, traces join
+./agentpocctl status               # pods per component namespace + ModelConfigs
+
+# Example plugins
+./agentpocctl example list
+./agentpocctl example pod-security up
+./agentpocctl example pod-security offender
+./agentpocctl example pod-security scan
 ```
 
 Then open the UI and try a sandboxed agent:
@@ -33,6 +46,64 @@ kubectl -n kagent port-forward svc/kagent-ui 8082:8080      # http://localhost:8
 kubectl apply -f examples/sandbox-agent.yaml
 kubectl -n kagent wait sandboxagent/hello-substrate --for=condition=Ready --timeout=5m
 ```
+
+## agentpocctl
+
+```
+agentpocctl [--config FILE] [--profile NAME] [--context CTX] <command> [args]
+```
+
+| Command | What it does |
+|---|---|
+| `install [flags]` | Runs `install.sh` with the profile, config file and any installer flag. |
+| `preflight`, `verify`, `check-images [IMG...]`, `push-image IMG`, `models` | The installer's other commands. |
+| `status` | Current context, pods in kagent, ate-system, agentgateway-system, llm, telemetry, cert-manager, step-ca, and every ModelConfig. |
+| `example list` | Example plugins with description, actions and path. |
+| `example NAME [ACTION] [args]` | Runs `examples/NAME/deploy.sh ACTION`; no action prints its help. |
+| `config init [FILE]` / `config show` | Copy `config.example.env` / print the non-default settings. |
+| `version` | agentpocctl and every pinned component version. |
+
+- **Config file.** Defaults to `$AGENTPOC_CONFIG`, else `config.env` next to `agentpocctl`.
+- **Precedence.** Profile < config file < command-line flags.
+- **`--context`.** Applies to `verify`, `status`, `check-images` and examples without
+  switching your current context. `install` and `preflight` always use the current context
+  (or `--create-cluster`).
+
+**Example plugins.** An example is any directory with a `deploy.sh`, under `examples/` or in
+`AGENTPOC_EXAMPLES_PATH` (colon-separated, for your own repos).
+- An optional `example.env` holds `DESCRIPTION="..."` and `ACTIONS="up scan ..."`; unknown
+  actions are rejected.
+- `deploy.sh` gets `AGENTPOC_ROOT`, `AGENTPOC_CONFIG`, `KUBE_CONTEXT`, `KAGENT_NS`, `AGW_NS`,
+  `AGW_URL` and `MODEL_CONFIG=agentgateway-model` in its environment. It reads its own
+  prefixed keys (e.g. `POD_SECURITY_SCAN_NAMESPACES=...`) from the shared config file,
+  prints usage for `help`, and exits non-zero on failure.
+- The installer ignores prefixed keys, so one `config.env` covers the platform and every
+  example.
+
+## Pluggable components and scaling
+
+| Component | Choices | Knobs |
+|---|---|---|
+| Cluster | current kubecontext (default) or `--create-cluster` | `--workers N`, `--cpus/--memory`, `--worker-cpus/--worker-memory`, `--node-image` |
+| CNI | `--cni auto\|cilium\|kindnet`, or `--cni-manifest FILE` (e.g. Calico) | `--values cilium=FILE` |
+| Image registry | `--registry local\|external\|none` (`--registry-url host:port`) | shared image store on/off |
+| Model provider | `--provider local\|openai\|anthropic`, or `--gateway-backend FILE` with your own `AgentgatewayBackend` named `models` (Bedrock, Vertex, Azure OpenAI, ...) | `--model` |
+| Local LLM | `--llm host` (Ollama on the Mac), `cluster` (Ollama StatefulSet), `external` (any OpenAI-compatible URL: LM Studio, vLLM, llama.cpp) | `--scale ollama=N`, `--resources ollama=cpu=2,memory=8Gi,memory-limit=12Gi`, `--llm-pvc-size` |
+| Agent Gateway | always on; the one model path | `--scale gateway=N`, `--values agentgateway=FILE`, HPA add-on |
+| Substrate | worker pool `kagent-default` | `--scale workerpool=N`, `--values kagent=FILE` |
+| Tracing | `--tracing-backend jaeger\|tempo\|otlp` (`--otlp-endpoint` for your own collector or SaaS) | `--scale collector=N`, `--resources collector=...`, `--collector-config FILE`, `--values tempo=FILE`, `--values grafana=FILE` |
+| Certificates | `--cert-manager`, `--trust-manager`, `--pki cert-manager\|step-ca` | `--values cert-manager=FILE`, `trust-manager=`, `step-ca=` |
+| Anything else | `--addon PATH` (repeatable): `*.yaml` applied, `*.sh` run, directories in name order | see [addons/README.md](addons/README.md) |
+| GitOps / review | `--render-dir DIR` writes every generated manifest, numbered | |
+
+- **`--values COMP=FILE`.** Applied after the script's own settings, so your file wins.
+- **Profiles.** [`profiles/`](profiles):
+  - `minimal`: hosted model only.
+  - `local-dev`: new cluster, Ollama on the Mac, Jaeger.
+  - `full`: 2 workers, Tempo + Grafana, PKI, scaled gateway and pool, HPA add-on.
+  - Add your own `profiles/NAME.env`.
+- **Every key.** [`config.example.env`](config.example.env) documents them; a key has the
+  same name as its variable in `install.sh`.
 
 ## What it needs on the Mac
 
@@ -55,19 +126,20 @@ kubectl -n kagent wait sandboxagent/hello-substrate --for=condition=Ready --time
 | | `--create-cluster` | `container cluster create` (`--name`, `--node-image`, `--cpus`, `--memory`, `--workers N`, `--worker-cpus`, `--worker-memory`). |
 | | `--cni auto\|cilium\|kindnet` | `auto` = Cilium when egress lockdown is on, so NetworkPolicy is enforced. |
 | | `--no-shared-image-store` | Don't let nodes use images from the Mac's `container` image store. |
-| | `--no-registry` | Skip the local registry. |
+| | `--registry local\|external\|none` | Local registry container (default), your own registry (`--registry-url`), or none. |
 | | `--force` | Continue even if preflight finds blocking problems. |
 | kagent | `--provider auto\|local\|openai\|anthropic` | `auto` = `local` when `--llm` is set, else `openai`. Hosted providers read `OPENAI_API_KEY` / `ANTHROPIC_API_KEY`. |
 | | `--kagent-version V`, `--kagent-values FILE`, `--skip-kagent` | Pin the version, pass extra Helm values to `kagent install`, or skip kagent. |
-| Local LLM | `--llm none\|host\|cluster` | `host`: Ollama on the Mac. `cluster`: Ollama Deployment + PVC in namespace `ollama`. |
+| Local LLM | `--llm none\|host\|cluster\|external` | `host`: Ollama on the Mac. `cluster`: Ollama StatefulSet in namespace `llm`. `external`: any OpenAI-compatible server at `--llm-url`. |
 | | `--llm-model TAG` | Any Ollama tag (default `qwen3:8b`). `./install.sh models` lists suggestions by RAM size. |
 | | `--llm-host-ip IP` | Override how the cluster reaches the Mac (auto-detected). |
 | Gateway | *(always)* | Installed with kagent or `--llm`: Gateway API CRDs, agentgateway, a `Gateway`, and one `AgentgatewayBackend` + `HTTPRoute` (`/v1`) to the chosen model. |
 | | `--model NAME` | Hosted model for `openai`/`anthropic` (defaults `gpt-5.4-nano`, `claude-sonnet-5-5`). |
 | | `--egress-lockdown on\|off` | `on` (default): NetworkPolicies so kagent and Substrate pods can't reach Ollama or the internet directly. |
-| Tracing | `--tracing` | OTel Collector + Jaeger; kagent runtimes (sandboxes included) and Agent Gateway export spans. |
+| Tracing | `--tracing`, `--tracing-backend jaeger\|tempo\|otlp` | OTel Collector + backend; kagent runtimes (sandboxes included) and Agent Gateway export spans. |
 | Certs | `--cert-manager`, `--trust-manager` | Install cert-manager (and trust-manager). |
 | PKI | `--pki cert-manager\|step-ca` | Local PKI with intermediate CAs (see below). |
+| Overrides | `--config`, `--profile`, `--values`, `--scale`, `--resources`, `--addon`, `--render-dir` | See *Pluggable components and scaling*. |
 | Misc | `--dry-run`, `-y` | Print instead of applying; don't prompt. |
 
 Other commands: `preflight`, `verify`, `check-images [IMG...]`, `models`, `push-image IMG`
@@ -148,11 +220,13 @@ Metal GPU acceleration, while the node VMs only get CPU. Apple container has no
 `host.docker.internal`; the node VMs reach the Mac at the gateway of the `container`
 default (vmnet) network, read from `container network inspect default` (typically
 `192.168.64.1`). The script binds `ollama serve` to that address only (not `0.0.0.0`), pulls
-the model, and creates a selector-less `ollama/ollama` Service + EndpointSlice pointing at
-it. If Ollama is already running on `127.0.0.1` only, the script stops and tells you how to
-rebind it (for the Ollama app: `launchctl setenv OLLAMA_HOST 192.168.64.1:11434`). Either
-mode ends with the same in-cluster name, `http://ollama.ollama.svc.cluster.local:11434`,
-which only Agent Gateway uses.
+the model, and creates a selector-less `llm/llm` Service + EndpointSlice pointing at
+it. `--llm external` does the same for any OpenAI-compatible server (a `localhost` URL is
+rewritten to the Mac's vmnet address), and `--llm cluster` runs an Ollama StatefulSet
+behind the same Service. If Ollama is already running on `127.0.0.1` only, the script stops and tells you how to
+rebind it (for the Ollama app: `launchctl setenv OLLAMA_HOST 192.168.64.1:11434`). Every
+mode ends with the same in-cluster name, `llm.llm.svc.cluster.local`, which only Agent
+Gateway may reach (an ingress NetworkPolicy in namespace `llm`).
 
 **Models only through Agent Gateway.** Agents never talk to a model directly:
 
@@ -176,7 +250,7 @@ which only Agent Gateway uses.
   script warns when it finds no Cilium.
   This also blocks other internet egress from those namespaces (for example a web-fetch tool);
   use `--egress-lockdown off` if you need that.
-- `./install.sh verify` proves it from inside the cluster: a chat completion through the
+- `agentpocctl verify` proves it from inside the cluster: a chat completion through the
   gateway from `ate-system` and `kagent` must return 200, while direct calls to the Ollama
   service, to the Mac's Ollama port and to `api.openai.com` must be blocked. It also checks
   Substrate's egress logs for denied requests to the gateway.
@@ -199,7 +273,7 @@ use. If you later want metrics and logs in Grafana, point the collector's export
   (gen_ai) spans, with model and token counts, join the agent's trace.
 - View traces: `kubectl -n telemetry port-forward svc/jaeger 16686`, open
   http://localhost:16686, pick the agentgateway service, and open a trace: it shows
-  agent run -> LLM call -> gateway -> backend. `./install.sh verify` checks that at least one
+  agent run -> LLM call -> gateway -> backend. `agentpocctl verify` checks that at least one
   trace spans both an agent and the gateway.
 - The Agent Substrate control plane (ate-api, atelet, atenet) has no documented OTel
   settings yet, so its internals don't appear as spans; the sandboxed agent's own spans do.
