@@ -39,6 +39,9 @@ export OPENAI_API_KEY=sk-...
 ./agentpocctl example pod-security up
 ./agentpocctl example pod-security offender
 ./agentpocctl example pod-security scan
+
+# Agent Gateway showcase: guardrails, rate/token limits, failover, JWT, MCP, A2A, tracing
+./examples/agentgateway-showcase/showcase.sh --pause
 ```
 
 Then open the UI and try a sandboxed agent:
@@ -116,6 +119,18 @@ runtime sockets, dangerous capabilities, root), plus a harmless offender for it 
 It scans live by default (a watcher sends new or changed pods to the agent and records
 findings as pod Events), with optional scheduled scans and an admission policy. Its model
 traffic goes only through Agent Gateway. Run it with `agentpocctl example pod-security up`.
+
+## Example: Agent Gateway showcase
+
+[`examples/agentgateway-showcase/showcase.sh`](examples/agentgateway-showcase/) is a
+standalone walkthrough of Agent Gateway's features with kagent agents on Agent Substrate:
+gen_ai logs and token metrics, model aliases, PII prompt guards, request and token rate
+limits, priority-group failover, JWT auth with CEL authorization, MCP federation with tool
+authorization, A2A publishing, header-based multi-provider routing and tracing. Each demo
+uses its own gateway route and agent, then cleans up. Pick demos with `--only`/`--skip`,
+skip hosted-key demos with `--cloud off`, use `--mode curl` for a quick gateway-only run,
+`--context` for another cluster, `--dry-run` to see the manifests. See its
+[README](examples/agentgateway-showcase/README.md).
 
 ## Claude credentials (`--anthropic-auth`)
 
