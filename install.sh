@@ -14,7 +14,7 @@ set -Eeuo pipefail
 # ----------------------------- pinned versions -------------------------------
 # Override any of these through the environment, e.g. KAGENT_VERSION=1.0.2 ./install.sh
 # Checked against upstream docs on 2026-12-05.
-INSTALLER_REV="2026-12-07.1"   # bumped on every change; printed at start and by 'agentpocctl version'
+INSTALLER_REV="2026-12-07.4"   # bumped on every change; printed at start and by 'agentpocctl version'
 : "${KAGENT_VERSION:=1.0.1}"                 # kagent CLI + charts (kagent.dev/docs/kagent/latest/setup/installation)
 : "${NODE_IMAGE:=docker.io/kindest/node:v1.37.0}" # `container cluster` defaults to v1.35.x; kagent 1.0 / Substrate 1.0 need 1.37+
 : "${MIN_CONTAINER_VERSION:=1.7.1}"          # apple/container with the `container cluster` command (renamed from `k8s`)
@@ -1798,11 +1798,13 @@ ensure_kagent_cli() {
 }
 
 # Helm releases that are not "deployed", as "namespace/name status" lines.
+# Helm 3 needs -a to list failed/pending releases; Helm 4 lists them all and rejects -a.
+helm_list_all() { helm list -a "$@" 2>/dev/null || helm list "$@" 2>/dev/null; }
+
 helm_unhealthy_releases() {
   have helm || return 0
-  helm list -A -a -o json 2>/dev/null | tr '{' '\n' \
-    | sed -n 's/.*"name":"\([^"]*\)","namespace":"\([^"]*\)".*"status":"\([^"]*\)".*/\2\/\1 \3/p' \
-    | awk '$2 != "deployed"'
+  # table, not JSON: NAME NAMESPACE REVISION UPDATED(4 words) STATUS CHART APP_VERSION
+  helm_list_all -A --no-headers | awk '{st=$(NF-2)} st != "deployed" {print $2 "/" $1, st}'
 }
 
 # A release left in pending-* by an interrupted run blocks every later helm upgrade
@@ -1829,27 +1831,49 @@ EOF
 # kagent hides helm's output (it may contain the API key). helm history's DESCRIPTION
 # column carries helm's error message without values, so show that instead.
 explain_kagent_failure() {
-  local line rel ns name
-  bad "kagent install failed; Helm's own error, from helm history (no values or keys shown):"
-  while read -r line; do
-    [ -n "$line" ] || continue
-    rel=${line% *}; ns=${rel%%/*}; name=${rel#*/}
-    printf '    %s (%s)\n' "$rel" "${line#* }"
-    helm history "$name" -n "$ns" --max 3 2>/dev/null | sed 's/^/      /'
-  done <<EOF
-$(helm_unhealthy_releases)
-EOF
+  local ns name
+  bad "kagent install failed. Helm releases and their last revisions (helm history shows Helm's error, never values):"
+  # kagent may roll a failed upgrade back, leaving the release "deployed", so show every
+  # release in the kagent and Substrate namespaces, not only failed ones.
+  for ns in "$KAGENT_NS" ate-system; do
+    for name in $(helm_list_all -n "$ns" -q); do
+      printf '    %s/%s\n' "$ns" "$name"
+      helm history "$name" -n "$ns" --max 3 2>/dev/null | sed 's/^/      /'
+    done
+  done
+  printf '    pods not running:\n'
+  for ns in "$KAGENT_NS" ate-system; do
+    kubectl get pods -n "$ns" --no-headers 2>/dev/null \
+      | awk -v ns="$ns" '$3 != "Running" && $3 != "Completed" {print "      [" ns "] " $0}'
+  done
+  printf '    pod certificate requests not issued (Substrate/kagent need these):\n'
+  kubectl get podcertificaterequests -A --no-headers 2>/dev/null | grep -v -i issued | tail -n 8 | sed 's/^/      /'
   printf '    recent warnings:\n'
   for ns in "$KAGENT_NS" ate-system; do
     kubectl get events -n "$ns" --field-selector type=Warning --sort-by=.lastTimestamp 2>/dev/null \
       | tail -n 8 | sed "s/^/      [$ns] /"
   done
-  printf '    more: helm list -A -a; helm history <release> -n <ns>; kubectl get pods -n %s; kubectl get pods -n ate-system\n' "$KAGENT_NS"
+}
+
+# This script points kagent's Helm-owned default-model-config at Agent Gateway with a
+# kubectl patch. Helm 4 upgrades with server-side apply and does not force conflicts, so
+# the next 'kagent install' fails ("conflicts with kubectl-patch"; resetting managedFields
+# only renames the owner to "before-first-apply"). Delete the object before every
+# 'kagent install': Helm recreates it, and configure_kagent_model re-points it afterwards.
+# Agents keep referencing it by name; the egress lockdown covers the moments in between.
+release_default_model_config() {
+  local mc; mc=$(kres modelconfigs)
+  kubectl -n "$KAGENT_NS" get "$mc" default-model-config >/dev/null 2>&1 || return 0
+  if $DRY_RUN; then echo "  [dry-run] delete ${KAGENT_NS}/default-model-config (Helm recreates it)"; return 0; fi
+  if kubectl -n "$KAGENT_NS" delete "$mc" default-model-config --wait=true >/dev/null; then
+    ok "default-model-config removed for the upgrade; Helm recreates it, then it is re-pointed at Agent Gateway"
+  else warn "could not delete default-model-config; the kagent upgrade may conflict"; fi
 }
 
 install_kagent() {
   ensure_kagent_cli
   $DRY_RUN || recover_pending_helm
+  if have_kagent_api; then release_default_model_config; fi
   log "kagent ${KAGENT_VERSION} + Agent Substrate (via 'kagent install')"
   mkdir -p "$STATE_DIR"
   local cfg_flag="" cfg="$STATE_DIR/kagent-config.yaml" files=""
