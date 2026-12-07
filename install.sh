@@ -14,7 +14,7 @@ set -Eeuo pipefail
 # ----------------------------- pinned versions -------------------------------
 # Override any of these through the environment, e.g. KAGENT_VERSION=1.0.2 ./install.sh
 # Checked against upstream docs on 2026-12-05.
-INSTALLER_REV="2026-12-07.5"   # bumped on every change; printed at start and by 'agentpocctl version'
+INSTALLER_REV="2026-12-07.6"   # bumped on every change; printed at start and by 'agentpocctl version'
 : "${KAGENT_VERSION:=1.0.1}"                 # kagent CLI + charts (kagent.dev/docs/kagent/latest/setup/installation)
 : "${NODE_IMAGE:=docker.io/kindest/node:v1.37.0}" # `container cluster` defaults to v1.35.x; kagent 1.0 / Substrate 1.0 need 1.37+
 : "${MIN_CONTAINER_VERSION:=1.7.1}"          # apple/container with the `container cluster` command (renamed from `k8s`)
@@ -699,27 +699,44 @@ $(cluster_images)"; fi
 }
 
 # Run a shell command in a short-lived curl pod that passes the "restricted" pod security level.
-probe() { # probe <namespace> <sh -c command>
-  local name="probe-$$-${RANDOM}"
-  kubectl run "$name" -n "$1" --rm -i --restart=Never --quiet --image="$PROBE_IMAGE" \
-    --overrides="{\"spec\":{\"securityContext\":{\"runAsNonRoot\":true,\"runAsUser\":100,\"seccompProfile\":{\"type\":\"RuntimeDefault\"}},\"containers\":[{\"name\":\"${name}\",\"securityContext\":{\"allowPrivilegeEscalation\":false,\"capabilities\":{\"drop\":[\"ALL\"]}}}]}}" \
-    --command -- sh -c "$2" 2>/dev/null | tr -d '\r' || true
+# Run <sh -c command> in a throwaway pod in <namespace> and print its output. The pod
+# runs detached and its log is read once it finishes: `kubectl run -i` races short pods
+# ("couldn't attach ... falling back to streaming logs") and then loses the output, which
+# made verify report allowed paths as "no answer" (seen on the Mac).
+# Returns 1 when the pod didn't run to completion; the reason is printed to stderr.
+probe_run() { # probe_run <namespace> <sh -c command>
+  local name="probe-$$-${RANDOM}" ns="$1" phase="" i rc=0
+  if ! kubectl run "$name" -n "$ns" --restart=Never --image="$PROBE_IMAGE" \
+      --overrides="{\"spec\":{\"securityContext\":{\"runAsNonRoot\":true,\"runAsUser\":100,\"seccompProfile\":{\"type\":\"RuntimeDefault\"}},\"containers\":[{\"name\":\"${name}\",\"securityContext\":{\"allowPrivilegeEscalation\":false,\"capabilities\":{\"drop\":[\"ALL\"]}}}]}}" \
+      --command -- sh -c "$2" >/dev/null 2>"${TMPDIR:-/tmp}/$name.err"; then
+    tail -n 1 "${TMPDIR:-/tmp}/$name.err" >&2; rm -f "${TMPDIR:-/tmp}/$name.err"; return 1
+  fi
+  rm -f "${TMPDIR:-/tmp}/$name.err"
+  for i in $(seq 1 90); do   # up to ~3 min (image pull + the command's own timeout)
+    phase=$(kubectl get pod "$name" -n "$ns" -o jsonpath='{.status.phase}' 2>/dev/null || true)
+    case "$phase" in Succeeded|Failed) break;; esac
+    sleep 2
+  done
+  case "$phase" in
+    Succeeded|Failed) kubectl logs "$name" -n "$ns" 2>/dev/null | tr -d '\r';;
+    *) echo "pod ${ns}/${name} still ${phase:-not created} after 3 min: $(kubectl get pod "$name" -n "$ns" \
+         -o jsonpath='{.status.containerStatuses[0].state.waiting.reason}' 2>/dev/null)" >&2; rc=1;;
+  esac
+  kubectl delete pod "$name" -n "$ns" --ignore-not-found --wait=false >/dev/null 2>&1 || true
+  return "$rc"
 }
+probe() { probe_run "$@" 2>/dev/null || true; }
 
 # probe_code <namespace> <curl ... -w '%{http_code}'>: prints the HTTP code ("000" = no
 # connection), or "ERR:<reason>" when the probe pod itself didn't run (image pull,
 # admission, scheduling), so a broken probe is never mistaken for "blocked".
 probe_code() {
-  local name="probe-$$-${RANDOM}" out err
+  local out err
   err=$(mktemp "${TMPDIR:-/tmp}/kagent-local-probe.XXXXXX")
-  out=$(kubectl run "$name" -n "$1" --rm -i --restart=Never --quiet --image="$PROBE_IMAGE" \
-    --pod-running-timeout=2m \
-    --overrides="{\"spec\":{\"securityContext\":{\"runAsNonRoot\":true,\"runAsUser\":100,\"seccompProfile\":{\"type\":\"RuntimeDefault\"}},\"containers\":[{\"name\":\"${name}\",\"securityContext\":{\"allowPrivilegeEscalation\":false,\"capabilities\":{\"drop\":[\"ALL\"]}}}]}}" \
-    --command -- sh -c "printf 'probe:'; $2" 2>"$err" | tr -d '\r' || true)
+  out=$(probe_run "$1" "printf 'probe:'; $2" 2>"$err" || true)
   case "$out" in
     *probe:*) out=${out##*probe:}; echo "${out:-000}";;
-    *) echo "ERR:$(grep -v '^ *$' "$err" | tail -n 1 | cut -c1-200)${PROBE_IMAGE:+ (image ${PROBE_IMAGE})}"
-       kubectl -n "$1" delete pod "$name" --ignore-not-found --wait=false >/dev/null 2>&1 || true;;
+    *) echo "ERR:$(grep -v '^ *$' "$err" | tail -n 1 | cut -c1-200) (image ${PROBE_IMAGE})";;
   esac
   rm -f "$err"
 }
