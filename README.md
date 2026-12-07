@@ -36,6 +36,7 @@ export OPENAI_API_KEY=sk-...
 ./agentpocctl example list
 ./agentpocctl example hello up        # minimal Agent on Agent Gateway
 ./agentpocctl example hello ask       # one A2A message end to end
+kubectl apply -f examples/hello/agent-claude.yaml   # same agent on Claude (needs --add-provider anthropic)
 ./agentpocctl example pod-security up
 ./agentpocctl example pod-security offender
 ./agentpocctl example pod-security scan

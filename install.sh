@@ -14,7 +14,7 @@ set -Eeuo pipefail
 # ----------------------------- pinned versions -------------------------------
 # Override any of these through the environment, e.g. KAGENT_VERSION=1.0.2 ./install.sh
 # Checked against upstream docs on 2026-12-05.
-INSTALLER_REV="2026-12-07.4"   # bumped on every change; printed at start and by 'agentpocctl version'
+INSTALLER_REV="2026-12-07.5"   # bumped on every change; printed at start and by 'agentpocctl version'
 : "${KAGENT_VERSION:=1.0.1}"                 # kagent CLI + charts (kagent.dev/docs/kagent/latest/setup/installation)
 : "${NODE_IMAGE:=docker.io/kindest/node:v1.37.0}" # `container cluster` defaults to v1.35.x; kagent 1.0 / Substrate 1.0 need 1.37+
 : "${MIN_CONTAINER_VERSION:=1.7.1}"          # apple/container with the `container cluster` command (renamed from `k8s`)
@@ -704,6 +704,24 @@ probe() { # probe <namespace> <sh -c command>
   kubectl run "$name" -n "$1" --rm -i --restart=Never --quiet --image="$PROBE_IMAGE" \
     --overrides="{\"spec\":{\"securityContext\":{\"runAsNonRoot\":true,\"runAsUser\":100,\"seccompProfile\":{\"type\":\"RuntimeDefault\"}},\"containers\":[{\"name\":\"${name}\",\"securityContext\":{\"allowPrivilegeEscalation\":false,\"capabilities\":{\"drop\":[\"ALL\"]}}}]}}" \
     --command -- sh -c "$2" 2>/dev/null | tr -d '\r' || true
+}
+
+# probe_code <namespace> <curl ... -w '%{http_code}'>: prints the HTTP code ("000" = no
+# connection), or "ERR:<reason>" when the probe pod itself didn't run (image pull,
+# admission, scheduling), so a broken probe is never mistaken for "blocked".
+probe_code() {
+  local name="probe-$$-${RANDOM}" out err
+  err=$(mktemp "${TMPDIR:-/tmp}/kagent-local-probe.XXXXXX")
+  out=$(kubectl run "$name" -n "$1" --rm -i --restart=Never --quiet --image="$PROBE_IMAGE" \
+    --pod-running-timeout=2m \
+    --overrides="{\"spec\":{\"securityContext\":{\"runAsNonRoot\":true,\"runAsUser\":100,\"seccompProfile\":{\"type\":\"RuntimeDefault\"}},\"containers\":[{\"name\":\"${name}\",\"securityContext\":{\"allowPrivilegeEscalation\":false,\"capabilities\":{\"drop\":[\"ALL\"]}}}]}}" \
+    --command -- sh -c "printf 'probe:'; $2" 2>"$err" | tr -d '\r' || true)
+  case "$out" in
+    *probe:*) out=${out##*probe:}; echo "${out:-000}";;
+    *) echo "ERR:$(grep -v '^ *$' "$err" | tail -n 1 | cut -c1-200)${PROBE_IMAGE:+ (image ${PROBE_IMAGE})}"
+       kubectl -n "$1" delete pod "$name" --ignore-not-found --wait=false >/dev/null 2>&1 || true;;
+  esac
+  rm -f "$err"
 }
 
 # ----------------------------- prerequisites ---------------------------------
@@ -2581,23 +2599,25 @@ verify_model_path() {
   for ns in ${LOCKDOWN_NAMESPACES:-$KAGENT_NS}; do
     kubectl get ns "$ns" >/dev/null 2>&1 || continue
     # The lockdown must not cut pods off from the API server (kagent controller, Substrate).
-    code=$(probe "$ns" "curl -sk -o /dev/null -w '%{http_code}' -m 5 https://kubernetes.default.svc/version")
-    case "$code" in 000|"") bad "${ns} -> Kubernetes API server: no answer (the egress policy blocks it; kagent UI will time out)"; fails=1;;
+    code=$(probe_code "$ns" "curl -sk -o /dev/null -w '%{http_code}' -m 5 https://kubernetes.default.svc/version")
+    case "$code" in ERR:*) bad "${ns}: the check pod could not run: ${code#ERR:}"; fails=1; continue;;
+      000|"") bad "${ns} -> Kubernetes API server: no answer (the egress policy blocks it; kagent UI will time out)"; fails=1;;
       *) ok "${ns} -> Kubernetes API server: reachable (HTTP ${code})";; esac
-    code=$(probe "$ns" "curl -s -o /dev/null -w '%{http_code}' -m 120 -H 'Content-Type: application/json' -H 'Authorization: Bearer ${GATEWAY_CLIENT_KEY}' -d \"${body}\" ${AGW_URL}/chat/completions")
+    code=$(probe_code "$ns" "curl -s -o /dev/null -w '%{http_code}' -m 120 -H 'Content-Type: application/json' -H 'Authorization: Bearer ${GATEWAY_CLIENT_KEY}' -d \"${body}\" ${AGW_URL}/chat/completions")
     if [ "$code" = "200" ]; then ok "${ns} -> Agent Gateway -> ${MODEL}: HTTP 200"
+    elif [ "${code#ERR:}" != "$code" ]; then bad "${ns} -> Agent Gateway: check pod could not run: ${code#ERR:}"; fails=1
     else bad "${ns} -> Agent Gateway: HTTP ${code:-no answer}"; fails=1; fi
 
-    code=$(probe "$ns" "curl -s -o /dev/null -w '%{http_code}' -m 5 http://${LLM_SVC_HOST}:${llm_port}/")
+    code=$(probe_code "$ns" "curl -s -o /dev/null -w '%{http_code}' -m 5 http://${LLM_SVC_HOST}:${llm_port}/")
     if kubectl get ns "$LLM_NS" >/dev/null 2>&1; then
-      case "$code" in 000|"") ok "${ns} -> LLM service directly: blocked";; *) bad "${ns} -> LLM service directly: HTTP ${code} (should be blocked)"; fails=1;; esac
+      case "$code" in ERR:*) bad "${ns}: check pod could not run: ${code#ERR:}"; fails=1;; 000|"") ok "${ns} -> LLM service directly: blocked";; *) bad "${ns} -> LLM service directly: HTTP ${code} (should be blocked)"; fails=1;; esac
     fi
     if [ -n "$host_ip" ]; then
-      code=$(probe "$ns" "curl -s -o /dev/null -w '%{http_code}' -m 5 http://${host_ip}:${llm_port}/")
-      case "$code" in 000|"") ok "${ns} -> ${host_ip}:${llm_port} directly: blocked";; *) bad "${ns} -> ${host_ip}:${llm_port} directly: HTTP ${code} (should be blocked)"; fails=1;; esac
+      code=$(probe_code "$ns" "curl -s -o /dev/null -w '%{http_code}' -m 5 http://${host_ip}:${llm_port}/")
+      case "$code" in ERR:*) bad "${ns}: check pod could not run: ${code#ERR:}"; fails=1;; 000|"") ok "${ns} -> ${host_ip}:${llm_port} directly: blocked";; *) bad "${ns} -> ${host_ip}:${llm_port} directly: HTTP ${code} (should be blocked)"; fails=1;; esac
     fi
-    code=$(probe "$ns" "curl -s -o /dev/null -w '%{http_code}' -m 5 https://api.openai.com/v1/models")
-    case "$code" in 000|"") ok "${ns} -> api.openai.com directly: blocked";; *) bad "${ns} -> api.openai.com directly: HTTP ${code} (should be blocked)"; fails=1;; esac
+    code=$(probe_code "$ns" "curl -s -o /dev/null -w '%{http_code}' -m 5 https://api.openai.com/v1/models")
+    case "$code" in ERR:*) bad "${ns}: check pod could not run: ${code#ERR:}"; fails=1;; 000|"") ok "${ns} -> api.openai.com directly: blocked";; *) bad "${ns} -> api.openai.com directly: HTTP ${code} (should be blocked)"; fails=1;; esac
   done
 
   # Substrate's egress gateway is default-deny; kagent derives an allow rule from each
