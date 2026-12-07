@@ -14,7 +14,7 @@ set -Eeuo pipefail
 # ----------------------------- pinned versions -------------------------------
 # Override any of these through the environment, e.g. KAGENT_VERSION=1.0.2 ./install.sh
 # Checked against upstream docs on 2026-12-05.
-INSTALLER_REV="2026-12-07.3"   # bumped on every change; printed at start and by 'agentpocctl version'
+INSTALLER_REV="2026-12-07.4"   # bumped on every change; printed at start and by 'agentpocctl version'
 : "${KAGENT_VERSION:=1.0.1}"                 # kagent CLI + charts (kagent.dev/docs/kagent/latest/setup/installation)
 : "${NODE_IMAGE:=docker.io/kindest/node:v1.37.0}" # `container cluster` defaults to v1.35.x; kagent 1.0 / Substrate 1.0 need 1.37+
 : "${MIN_CONTAINER_VERSION:=1.7.1}"          # apple/container with the `container cluster` command (renamed from `k8s`)
@@ -1856,17 +1856,18 @@ explain_kagent_failure() {
 }
 
 # This script points kagent's Helm-owned default-model-config at Agent Gateway with a
-# kubectl patch. Helm 4 upgrades with server-side apply, which then refuses the upgrade
-# ("conflicts with kubectl-patch"). Reset the object's field ownership before every
-# 'kagent install' so Helm can apply; configure_kagent_model re-points it afterwards.
+# kubectl patch. Helm 4 upgrades with server-side apply and does not force conflicts, so
+# the next 'kagent install' fails ("conflicts with kubectl-patch"; resetting managedFields
+# only renames the owner to "before-first-apply"). Delete the object before every
+# 'kagent install': Helm recreates it, and configure_kagent_model re-points it afterwards.
+# Agents keep referencing it by name; the egress lockdown covers the moments in between.
 release_default_model_config() {
   local mc; mc=$(kres modelconfigs)
   kubectl -n "$KAGENT_NS" get "$mc" default-model-config >/dev/null 2>&1 || return 0
-  if $DRY_RUN; then echo "  [dry-run] reset managedFields of ${KAGENT_NS}/default-model-config"; return 0; fi
-  if kubectl -n "$KAGENT_NS" patch "$mc" default-model-config --type merge \
-      -p '{"metadata":{"managedFields":[{}]}}' >/dev/null; then
-    ok "default-model-config handed back to Helm for the upgrade (re-pointed at Agent Gateway after)"
-  else warn "could not reset field ownership of default-model-config; the kagent upgrade may conflict"; fi
+  if $DRY_RUN; then echo "  [dry-run] delete ${KAGENT_NS}/default-model-config (Helm recreates it)"; return 0; fi
+  if kubectl -n "$KAGENT_NS" delete "$mc" default-model-config --wait=true >/dev/null; then
+    ok "default-model-config removed for the upgrade; Helm recreates it, then it is re-pointed at Agent Gateway"
+  else warn "could not delete default-model-config; the kagent upgrade may conflict"; fi
 }
 
 install_kagent() {
