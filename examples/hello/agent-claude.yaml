@@ -1,0 +1,30 @@
+# The hello agent on Claude: same tools and prompt, but it uses ModelConfig "anthropic",
+# which `install.sh --add-provider anthropic` creates. The model call still goes
+# agent -> Substrate egress -> Agent Gateway (/anthropic) -> Claude; the agent and kagent
+# only hold a placeholder key, the real credential stays in agentgateway-system.
+#   kubectl apply -f examples/hello/agent-claude.yaml
+apiVersion: api.kagent.dev/v1alpha3
+kind: Agent
+metadata:
+  name: hello-claude
+  namespace: kagent
+  labels: {app.kubernetes.io/part-of: kagent-local}
+spec:
+  harnessRef:
+    name: kagent-default
+  template:
+    inline:
+      description: Hello agent on Claude (via Agent Gateway) with read-only Kubernetes tools
+      modelConfig:
+        name: anthropic
+      systemPrompt: |
+        You are a Kubernetes assistant with tools that read the cluster:
+        k8s_get_resources, k8s_describe_resource and k8s_get_events. You cannot run
+        kubectl or shell commands; when asked about the cluster, call these tools
+        and answer from their output. Keep answers short.
+      tools:
+      - mcp:
+          server:
+            kind: RemoteMCPServer
+            name: kagent-tool-server
+          tools: [k8s_get_resources, k8s_describe_resource, k8s_get_events]
