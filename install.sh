@@ -14,7 +14,7 @@ set -Eeuo pipefail
 # ----------------------------- pinned versions -------------------------------
 # Override any of these through the environment, e.g. KAGENT_VERSION=1.0.2 ./install.sh
 # Checked against upstream docs on 2026-12-05.
-INSTALLER_REV="2026-12-06.10"   # bumped on every change; printed at start and by 'agentpocctl version'
+INSTALLER_REV="2026-12-07.1"   # bumped on every change; printed at start and by 'agentpocctl version'
 : "${KAGENT_VERSION:=1.0.1}"                 # kagent CLI + charts (kagent.dev/docs/kagent/latest/setup/installation)
 : "${NODE_IMAGE:=docker.io/kindest/node:v1.37.0}" # `container cluster` defaults to v1.35.x; kagent 1.0 / Substrate 1.0 need 1.37+
 : "${MIN_CONTAINER_VERSION:=1.7.1}"          # apple/container with the `container cluster` command (renamed from `k8s`)
@@ -197,7 +197,10 @@ confirm() {
   [ -t 0 ] || return 1
   printf '%s [y/N] ' "$1"; read -r a; case "$a" in y|Y|yes|YES) return 0;; *) return 1;; esac
 }
-trap 'bad "failed at line $LINENO: $BASH_COMMAND"' ERR
+# Report only failures that stop the script. With set -E the trap is inherited by $(...)
+# subshells, where a non-zero pipeline (e.g. `git rev-parse` outside a checkout) is
+# harmless and must not print a scary "failed at line" message.
+trap '[ "$BASH_SUBSHELL" -eq 0 ] && bad "failed at line $LINENO: $BASH_COMMAND"' ERR
 
 usage() {
   cat <<'EOF'
@@ -705,7 +708,8 @@ probe() { # probe <namespace> <sh -c command>
 
 # ----------------------------- prerequisites ---------------------------------
 check_host() {
-  log "install.sh ${INSTALLER_REV}$(git -C "$SCRIPT_DIR" rev-parse --short HEAD 2>/dev/null | sed 's/^/ (git /; s/$/)/')"
+  local git_rev; git_rev=$(git -C "$SCRIPT_DIR" rev-parse --short HEAD 2>/dev/null || true)
+  log "install.sh ${INSTALLER_REV}${git_rev:+ (git ${git_rev})}"
   log "Checking host tools"
   if [ "$(uname -s)" = "Darwin" ]; then
     if [ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" = "1" ]; then

@@ -219,7 +219,7 @@ cmd_config() {
 }
 
 cmd_version() {
-  echo "agentpocctl ${VERSION}, install.sh $(sed -n 's/^INSTALLER_REV="\([^"]*\)".*/\1/p' "$INSTALLER")$(git -C "$AGENTPOC_ROOT" rev-parse --short HEAD 2>/dev/null | sed 's/^/, git /')"
+  echo "agentpocctl ${VERSION}, install.sh $(sed -n 's/^INSTALLER_REV="\([^"]*\)".*/\1/p' "$INSTALLER")$(git -C "$AGENTPOC_ROOT" rev-parse --short HEAD 2>/dev/null | sed 's/^/, git /' || true)"
   sed -n 's/^: "\${\([A-Z_]*\):=\([^}]*\)}".*/  \1=\2/p' "$INSTALLER"
 }
 
