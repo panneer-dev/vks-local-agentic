@@ -14,7 +14,7 @@ set -Eeuo pipefail
 # ----------------------------- pinned versions -------------------------------
 # Override any of these through the environment, e.g. KAGENT_VERSION=1.0.2 ./install.sh
 # Checked against upstream docs on 2026-12-05.
-INSTALLER_REV="2026-12-07.6"   # bumped on every change; printed at start and by 'agentpocctl version'
+INSTALLER_REV="2026-12-07.7"   # bumped on every change; printed at start and by 'agentpocctl version'
 : "${KAGENT_VERSION:=1.0.1}"                 # kagent CLI + charts (kagent.dev/docs/kagent/latest/setup/installation)
 : "${NODE_IMAGE:=docker.io/kindest/node:v1.37.0}" # `container cluster` defaults to v1.35.x; kagent 1.0 / Substrate 1.0 need 1.37+
 : "${MIN_CONTAINER_VERSION:=1.7.1}"          # apple/container with the `container cluster` command (renamed from `k8s`)
@@ -2196,13 +2196,24 @@ EOF
 
 add_extra_providers() {
   [ -n "$EXTRA_PROVIDERS" ] || return 0
-  local p keyvar key model secret kprov cfg mc
+  local p keyvar key model secret kprov cfg mc ai_routes
   for p in $EXTRA_PROVIDERS; do
     case "$p" in
       anthropic) keyvar=ANTHROPIC_API_KEY; key="${ANTHROPIC_API_KEY:-}"; model="$ANTHROPIC_MODEL"; kprov=Anthropic; cfg=anthropic;;
       openai)    keyvar=OPENAI_API_KEY;    key="${OPENAI_API_KEY:-}";    model="$OPENAI_MODEL";    kprov=OpenAI;    cfg=openAI;;
     esac
     log "Extra provider ${p}: ${model} via ${AGW_URL%/v1}/${p}"
+    # kagent's Anthropic client speaks the native Messages API (POST <baseUrl>/v1/messages);
+    # without this the gateway parses every request as OpenAI Completions and answers
+    # 400 "failed to parse Completions request: missing field type" (seen on the Mac).
+    ai_routes="    ai: {}"
+    if [ "$p" = anthropic ]; then
+      ai_routes="    ai:
+      routes:
+        '/anthropic/v1/messages': Messages
+        '/v1/messages': Messages
+        '*': Passthrough"
+    fi
     secret="${p}-secret"
     if [ "$p" = anthropic ] && [ "$ANTHROPIC_AUTH" != secret ]; then
       deploy_claude_key_broker
@@ -2221,6 +2232,8 @@ spec:
       # claude-key-broker adds the credential and forwards to api.anthropic.com over TLS
       host: claude-key-broker.${AGW_NS}.svc.cluster.local
       port: 8080
+  policies:
+${ai_routes}
 EOF
       # a key left from --anthropic-auth secret must not linger in a native Secret
       run kubectl -n "$AGW_NS" delete secret "$secret" --ignore-not-found >/dev/null
@@ -2245,6 +2258,7 @@ spec:
       ${p}:
         model: "${model}"
   policies:
+${ai_routes}
     auth:
       secretRef:
         name: ${secret}
