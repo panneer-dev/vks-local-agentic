@@ -1,0 +1,24 @@
+# Optional: OpenCost (CNCF) for per-namespace / per-workload cost allocation on top of the
+# same Prometheus. Not needed for the benchmark: the agent_savings:* rules already price
+# both modes. Custom pricing makes OpenCost use the same $/vCPU-hour and $/GiB-hour as the
+# benchmark (deploy.sh fills them in), so both views agree.
+opencost:
+  exporter:
+    defaultClusterId: agent-savings-local
+    resources: {requests: {cpu: 10m, memory: 64Mi}, limits: {memory: 512Mi}}
+  prometheus:
+    internal:
+      enabled: true
+      namespaceName: __MONITORING_NS__
+      serviceName: prometheus-server
+      port: 80
+  customPricing:
+    enabled: true
+    provider: custom
+    costModel:
+      description: agent-savings benchmark prices
+      CPU: "__PRICE_CPU__"
+      RAM: "__PRICE_MEM__"
+      storage: "__PRICE_STORAGE_HOURLY__"
+      GPU: "0"
+  ui: {enabled: true}

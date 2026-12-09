@@ -1,0 +1,25 @@
+# Mode B: the same agent as a kagent 1.0 Agent on Agent Substrate.
+# deploy.sh renders this once per agent. There is no pod per agent: kagent creates an
+# Actor on demand, Substrate runs it on a pre-warmed gVisor worker from the WorkerPool
+# behind the Harness, and checkpoints it to object storage when it goes idle, which
+# frees the worker for another agent. What you pay for is the WorkerPool (sized for
+# agents active at the same time) plus Substrate's control plane, not one pod per agent.
+# Same prompt, same model path (ModelConfig -> Agent Gateway), no tools, as in mode A.
+apiVersion: api.kagent.dev/v1alpha3
+kind: Agent
+metadata:
+  name: __NAME__
+  namespace: __KAGENT_NS__
+  labels:
+    agentpoc.dev/demo: agent-savings
+    agentpoc.dev/savings-mode: substrate
+spec:
+  harnessRef:
+    name: __HARNESS__
+  template:
+    inline:
+      description: agent-savings benchmark agent (Agent Substrate)
+      modelConfig:
+        name: __MODEL_CONFIG__
+      systemPrompt: |
+__PROMPT_INDENTED__

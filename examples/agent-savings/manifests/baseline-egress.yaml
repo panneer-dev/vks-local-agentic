@@ -1,0 +1,19 @@
+# Baseline agent pods may reach only DNS and Agent Gateway (project rule: in-cluster
+# agents reach models only through the gateway). Substrate agents get the same from
+# Substrate's atenet-egress, which kagent derives from the ModelConfig.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: agent-pods-models-via-agentgateway-only
+  namespace: __NS__
+  labels: {agentpoc.dev/demo: agent-savings}
+spec:
+  podSelector:
+    matchLabels: {agentpoc.dev/savings-mode: pods}
+  policyTypes: [Egress]
+  egress:
+  - to:
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: __AGW_NS__}}
+  - to:
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
+    ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]

@@ -1,0 +1,33 @@
+# One load phase against one mode. deploy.sh creates one Job per phase and saves its log.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: __JOB__
+  namespace: __NS__
+  labels: {agentpoc.dev/demo: agent-savings, agentpoc.dev/savings-loadgen: "__MODE__"}
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels: {agentpoc.dev/demo: agent-savings, agentpoc.dev/savings-loadgen: "__MODE__"}
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext: {runAsNonRoot: true, runAsUser: 65534, seccompProfile: {type: RuntimeDefault}}
+      containers:
+      - name: loadgen
+        image: __IMAGE__
+        command: ["python3", "-u", "/app/loadgen.py", "--targets", "/targets/targets.txt",
+                  "--mode", "__MODE__", "--duration", "__DURATION__", "--interval", "__INTERVAL__",
+                  "--active", "__ACTIVE__", "--seed", "__SEED__", "--prompt", "__LOAD_PROMPT__"]
+        resources: {requests: {cpu: 20m, memory: 32Mi}, limits: {memory: 128Mi}}
+        securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+        volumeMounts:
+        - {name: app, mountPath: /app, readOnly: true}
+        - {name: targets, mountPath: /targets, readOnly: true}
+      volumes:
+      - name: app
+        configMap: {name: agent-savings-runtime}
+      - name: targets
+        configMap: {name: agent-savings-targets}

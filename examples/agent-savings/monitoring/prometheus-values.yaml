@@ -1,0 +1,14 @@
+# prometheus-community/prometheus, small footprint for a laptop cluster. deploy.sh appends
+# serverFiles.recording_rules.yml from recording-rules.yaml. Override with
+# AGENT_SAVINGS_PROMETHEUS_VALUES=FILE (applied after this file, so it wins).
+alertmanager: {enabled: false}
+prometheus-pushgateway: {enabled: false}
+prometheus-node-exporter: {enabled: false}     # cAdvisor (kubelet) and kube-state-metrics are enough here
+kube-state-metrics:
+  enabled: true
+  resources: {requests: {cpu: 10m, memory: 64Mi}, limits: {memory: 256Mi}}
+server:
+  retention: 7d
+  persistentVolume: {enabled: false}            # benchmark data; set true (+ storageClass) to keep it across restarts
+  global: {scrape_interval: 15s, evaluation_interval: 30s}
+  resources: {requests: {cpu: 100m, memory: 512Mi}, limits: {memory: 1536Mi}}
