@@ -14,7 +14,7 @@ set -Eeuo pipefail
 # ----------------------------- pinned versions -------------------------------
 # Override any of these through the environment, e.g. KAGENT_VERSION=1.0.2 ./install.sh
 # Checked against upstream docs on 2026-12-05.
-INSTALLER_REV="2026-12-10.1"   # bumped on every change; printed at start and by 'agentpocctl version'
+INSTALLER_REV="2026-12-10.2"   # bumped on every change; printed at start and by 'agentpocctl version'
 : "${KAGENT_VERSION:=1.0.1}"                 # kagent CLI + charts (kagent.dev/docs/kagent/latest/setup/installation)
 : "${NODE_IMAGE:=docker.io/kindest/node:v1.37.0}" # `container cluster` defaults to v1.35.x; kagent 1.0 / Substrate 1.0 need 1.37+
 : "${MIN_CONTAINER_VERSION:=1.7.1}"          # apple/container with the `container cluster` command (renamed from `k8s`)
@@ -878,13 +878,18 @@ create_cluster() {
       local cni_file="$STATE_DIR/cilium-${CILIUM_VERSION}.yaml"
       run helm repo add cilium https://helm.cilium.io >/dev/null 2>&1 || true
       run helm repo update cilium >/dev/null
-      if $DRY_RUN; then echo "  [dry-run] helm template cilium cilium/cilium --version ${CILIUM_VERSION} --set ipam.mode=kubernetes > ${cni_file}"
+      # helm template has no cluster to ask, so it assumes a built-in Kubernetes version;
+      # some Helm 4.0.0 builds report v1.20 there, which fails Cilium's
+      # kubeVersion check. Tell it the node image's version instead.
+      local kube_ver="${NODE_IMAGE##*:}"
+      case "$kube_ver" in v[0-9]*.[0-9]*) ;; *) kube_ver="v1.37.0";; esac
+      if $DRY_RUN; then echo "  [dry-run] helm template cilium cilium/cilium --version ${CILIUM_VERSION} --kube-version ${kube_ver} --set ipam.mode=kubernetes > ${cni_file}"
       else
         if [ -n "$VALUES_CILIUM" ]; then
-          helm template cilium cilium/cilium --version "$CILIUM_VERSION" --namespace kube-system \
+          helm template cilium cilium/cilium --version "$CILIUM_VERSION" --kube-version "$kube_ver" --namespace kube-system \
             --set ipam.mode=kubernetes -f "$VALUES_CILIUM" > "$cni_file"
         else
-          helm template cilium cilium/cilium --version "$CILIUM_VERSION" --namespace kube-system \
+          helm template cilium cilium/cilium --version "$CILIUM_VERSION" --kube-version "$kube_ver" --namespace kube-system \
             --set ipam.mode=kubernetes > "$cni_file"
         fi
       fi
