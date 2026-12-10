@@ -133,6 +133,16 @@ settings** the installer touches:
 `container cluster`, otherwise `datacenter`. Profiles `local-container` and `datacenter`
 set `ALL=true` plus the matching cluster settings.
 
+**Nodes without internet** (e.g. a locked-down company laptop where only the Mac can reach
+registries): `--prefetch-images on` (on by default for the local profile with the shared
+image store; set in `local-container`). Before `container cluster create`, the Mac pulls
+kubeadm's control-plane images (listed by the node image's own kubeadm), containerd's pause
+image and every image in the Cilium manifest. During the install, a background loop pulls
+on the Mac the image of any pod stuck in `ErrImagePull`/`ImagePullBackOff` and recreates
+the pod. Nodes see the Mac's images through the shared image store, so no image names or
+chart values change. Preflight reports whether the nodes can reach the internet. After
+deploying an example, `agentpocctl node-images` does one such pass.
+
 Monitoring knobs: `--monitoring-ns`, `--prometheus install|URL` (your own Prometheus; Grafana
 points at it), `--no-grafana`, `--prometheus-retention 7d`, `--prometheus-storage 20Gi`
 (PVC on `--storage-class`), `--resources prometheus=memory-limit=2Gi`, `--scale grafana=N`,

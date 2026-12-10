@@ -14,7 +14,7 @@ set -Eeuo pipefail
 # ----------------------------- pinned versions -------------------------------
 # Override any of these through the environment, e.g. KAGENT_VERSION=1.0.2 ./install.sh
 # Checked against upstream docs on 2026-12-05.
-INSTALLER_REV="2026-12-10.3"   # bumped on every change; printed at start and by 'agentpocctl version'
+INSTALLER_REV="2026-12-10.4"   # bumped on every change; printed at start and by 'agentpocctl version'
 : "${KAGENT_VERSION:=1.0.1}"                 # kagent CLI + charts (kagent.dev/docs/kagent/latest/setup/installation)
 : "${NODE_IMAGE:=docker.io/kindest/node:v1.37.0}" # `container cluster` defaults to v1.35.x; kagent 1.0 / Substrate 1.0 need 1.37+
 : "${MIN_CONTAINER_VERSION:=1.7.1}"          # apple/container with the `container cluster` command (renamed from `k8s`)
@@ -41,6 +41,8 @@ INSTALLER_REV="2026-12-10.3"   # bumped on every change; printed at start and by
 CMD="install"
 ALL=false                  # --all: every core component (kagent + Substrate, Agent Gateway, monitoring, local CA)
 CLUSTER_PROFILE="auto"     # auto | local | datacenter: which cluster settings apply (see resolve_cluster_profile)
+PREFETCH_IMAGES="auto"     # auto | on | off: pull every image on the Mac so nodes without internet run them
+                           # (shared image store). auto = on for the local profile with the shared image store
 CREATE_CLUSTER=false
 CLUSTER_NAME="kagent"
 WORKERS=0                  # 0 = single node that also runs workloads
@@ -161,7 +163,7 @@ STORAGE_CLASS STORAGE STORAGE_DEFAULT BLOCK_CLASS FILE_CLASS NFS_SERVER NFS_SHAR
 NFS_CONTROLLER_REPLICAS VALUES_CSI_NFS HOSTPATH_CSI_VERSION SNAPSHOTTER_VERSION CSI_NFS_CHART_VERSION
 GATEWAY_BACKEND_FILE EXTRA_PROVIDERS ANTHROPIC_MODEL OPENAI_MODEL ANTHROPIC_AUTH ANTHROPIC_KEY_VOLUME BROKER_IMAGE BROKER_REPLICAS
 ANTHROPIC_FEDERATION_RULE_ID ANTHROPIC_ORGANIZATION_ID ANTHROPIC_SERVICE_ACCOUNT_ID ANTHROPIC_WORKSPACE_ID EGRESS_LOCKDOWN LOCKDOWN_NAMESPACES TRACING TRACING_BACKEND OTLP_ENDPOINT COLLECTOR_CONFIG_FILE
-CERT_MANAGER TRUST_MANAGER PKI ADDONS RENDER_DIR ALL CLUSTER_PROFILE
+CERT_MANAGER TRUST_MANAGER PKI ADDONS RENDER_DIR ALL CLUSTER_PROFILE PREFETCH_IMAGES
 MONITORING MONITORING_NS PROMETHEUS GRAFANA PROMETHEUS_RETENTION PROMETHEUS_STORAGE_SIZE PROMETHEUS_MEMORY_LIMIT
 GRAFANA_REPLICAS VALUES_PROMETHEUS VALUES_MONITORING_GRAFANA PROMETHEUS_CHART_VERSION
 WORKERPOOL_REPLICAS GATEWAY_REPLICAS COLLECTOR_REPLICAS OLLAMA_REPLICAS OLLAMA_CPU OLLAMA_MEMORY
@@ -228,6 +230,8 @@ USAGE
 
 COMMANDS
   install          (default) preflight, then install everything selected by flags
+  node-images      pull on the Mac every image a pod can't pull and restart those pods
+                   (nodes without internet; e.g. after deploying an example)
   preflight        only check the current kubecontext and print what is missing
   wif-info         print the issuer, JWKS and rule values to register for --anthropic-auth wif
   push-image IMG   copy the linux/arm64 variant of an image into the local registry
@@ -258,6 +262,12 @@ EVERYTHING
                            auto       = local with --create-cluster or when the current context
                                         is a `container cluster`, otherwise datacenter
                            (profiles: --profile local-container | datacenter set this and --all)
+  --prefetch-images auto|on|off
+                           for nodes without internet (e.g. a locked-down laptop): pull every
+                           image on the Mac and let the nodes use it through the shared image
+                           store. Before the cluster is created: kubeadm's control-plane images
+                           and Cilium; while installing: any image a pod can't pull. auto (default)
+                           = on for the local profile with the shared image store
 
 CONFIG
   --config FILE            KEY=value settings (see config.example.env); repeatable, later
@@ -474,7 +484,7 @@ parse_args() {
   done
   if [ $# -gt 0 ]; then
     case "$1" in
-      install|preflight|models|verify|verify-storage|wif-info) CMD="$1"; shift;;
+      install|preflight|models|verify|verify-storage|wif-info|node-images) CMD="$1"; shift;;
       check-images) CMD="check-images"; shift; CHECK_IMAGES="$*"; set --;;
       push-image) CMD="push-image"; shift; PUSH_IMAGE="${1:-}"; [ -n "$PUSH_IMAGE" ] || die "push-image needs an image"; shift;;
     esac
@@ -484,6 +494,7 @@ parse_args() {
       --config|--profile) shift;;
       --all) ALL=true;;
       --cluster-profile) CLUSTER_PROFILE="$2"; shift;;
+      --prefetch-images) PREFETCH_IMAGES="$2"; shift;;
       --monitoring) MONITORING=true;;
       --monitoring-ns) MONITORING=true; MONITORING_NS="$2"; shift;;
       --prometheus) MONITORING=true; PROMETHEUS="$2"; shift;;
@@ -586,6 +597,7 @@ parse_args() {
 
   case "$CNI" in auto|cilium|kindnet) ;; *) die "--cni must be auto|cilium|kindnet";; esac
   case "$CLUSTER_PROFILE" in auto|local|datacenter) ;; *) die "--cluster-profile must be auto|local|datacenter";; esac
+  case "$PREFETCH_IMAGES" in auto|on|off) ;; *) die "--prefetch-images must be auto|on|off";; esac
   case "$PROMETHEUS" in install|http://*|https://*) ;; *) die "--prometheus must be install or an http(s) URL";; esac
   case "$GRAFANA" in install|none) ;; *) die "GRAFANA must be install or none";; esac
   if $ALL; then
@@ -866,16 +878,17 @@ create_cluster() {
     ok "cluster already exists; reusing it"
   else
     mkdir -p "$STATE_DIR"
+    local cni_file=""
     set -- --name "$CLUSTER_NAME" --node-image "$NODE_IMAGE" --cpus "$NODE_CPUS" --memory "$NODE_MEMORY"
     [ "$WORKERS" -gt 0 ] && set -- "$@" --workers "count=${WORKERS},cpus=${WORKER_CPUS},memory=${WORKER_MEMORY}"
     $SHARED_IMAGE_STORE && set -- "$@" --shared-image-store
     if [ -n "$CNI_MANIFEST" ]; then
       [ -f "$CNI_MANIFEST" ] || die "CNI manifest not found: $CNI_MANIFEST"
-      set -- "$@" --cni "$CNI_MANIFEST"
+      set -- "$@" --cni "$CNI_MANIFEST"; cni_file="$CNI_MANIFEST"
     elif [ "$CNI" = "cilium" ]; then
       # apple/container's documented Cilium setup: plain manifest, Kubernetes IPAM so the
       # pod CIDR doesn't collide with the default 10.0.0.0/8 cluster-pool.
-      local cni_file="$STATE_DIR/cilium-${CILIUM_VERSION}.yaml"
+      cni_file="$STATE_DIR/cilium-${CILIUM_VERSION}.yaml"
       run helm repo add cilium https://helm.cilium.io >/dev/null 2>&1 || true
       run helm repo update cilium >/dev/null
       # helm template has no cluster to ask, so it assumes a built-in Kubernetes version;
@@ -895,6 +908,7 @@ create_cluster() {
       fi
       set -- "$@" --cni "$cni_file"
     fi
+    [ "$PREFETCH_IMAGES" = on ] && prefetch_cluster_images "${cni_file:-}"
     if $DRY_RUN; then run container cluster create "$@"
     else
       # Keep the full output: kubeadm's error is long and terminals cut it off.
@@ -1111,6 +1125,7 @@ preflight() {
   local alloc
   alloc=$(kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.name}{" cpu="}{.status.allocatable.cpu}{" mem="}{.status.allocatable.memory}{"\n"}{end}' 2>/dev/null || true)
   printf '%s\n' "$alloc" | sed '/^$/d; s/^/  · /'
+  node_egress_check
   storage_preflight
 
   # Other components already present
@@ -1779,6 +1794,102 @@ EOF
   fi
 }
 
+# ----------------------------- nodes without internet ------------------------
+# On a locked-down laptop the node VMs may reach nothing outside the Mac, while the Mac
+# itself can pull images. With the shared image store, nodes use images from the Mac's
+# `container` image store first ("a local image takes precedence over a registry image of
+# the same name, for every pull policy"), so pulling an image on the Mac is enough: no
+# image names change and no chart needs a registry override.
+#  - before `container cluster create`: kubeadm's control-plane images (asked from the
+#    node image's own kubeadm) and every image in the CNI manifest
+#  - during the install: a background loop pulls the image of any pod stuck in
+#    ErrImagePull/ImagePullBackOff on the Mac and deletes the pod so its controller
+#    recreates it with the local image (bare pods are left to the kubelet's retry)
+mac_has_image() { container image inspect "$1" >/dev/null 2>&1; }
+mac_pull() { # mac_pull IMG...: pull linux/arm64 into the Mac's store unless it is there
+  local img alt rc=0
+  for img in "$@"; do
+    [ -n "$img" ] || continue
+    if mac_has_image "$img"; then continue; fi
+    if $DRY_RUN; then echo "  [dry-run] container image pull --platform linux/arm64 ${img}"; continue; fi
+    if container image pull --platform linux/arm64 "$img" >/dev/null 2>&1; then ok "pulled on the Mac: ${img}"; continue; fi
+    # name:tag@sha256:... -> try name@sha256:... (digest only)
+    case "$img" in *@sha256:*) alt="${img%%@*}"; alt="${alt%:*}@${img#*@}"
+      if container image pull --platform linux/arm64 "$alt" >/dev/null 2>&1; then ok "pulled on the Mac: ${alt}"; continue; fi;; esac
+    warn "could not pull ${img} on the Mac (container image pull --platform linux/arm64 ${img})"; rc=1
+  done
+  return "$rc"
+}
+control_plane_images() { # what the node needs at boot, read from the node image (no network needed)
+  local v="${NODE_IMAGE##*:}"
+  # kubeadm's control-plane images for this version
+  container run --rm --entrypoint kubeadm "$NODE_IMAGE" config images list --kubernetes-version "$v" 2>/dev/null \
+    | grep -E '^[a-z0-9.-]+(\.[a-z]+|:[0-9]+)?/' || true
+  # containerd's sandbox (pause) image and the images of kind's bundled manifests (kindnet,
+  # local-path), which a node normally has preloaded but may not see through the shared store
+  container run --rm --entrypoint sh "$NODE_IMAGE" -c 'cat /etc/containerd/config.toml /kind/manifests/*.yaml 2>/dev/null' 2>/dev/null \
+    | grep -Eo '(registry\.k8s\.io|docker\.io)/[A-Za-z0-9._/-]+(:[A-Za-z0-9._-]+)?(@sha256:[a-f0-9]+)?' | sort -u || true
+}
+manifest_images() { # images referenced in a manifest file
+  [ -f "$1" ] || return 0
+  sed -n 's/^[[:space:]-]*image:[[:space:]]*//p' "$1" | tr -d '"'"'"' ' | sed '/^$/d' | sort -u
+}
+prefetch_cluster_images() { # prefetch_cluster_images <cni-manifest-or-empty>
+  log "Pulling images on the Mac for nodes without internet (shared image store)"
+  if ! $DRY_RUN; then
+    mac_has_image "$NODE_IMAGE" || run container image pull --platform linux/arm64 "$NODE_IMAGE" >/dev/null
+  fi
+  local cp; cp=$($DRY_RUN || control_plane_images | sort -u)
+  if $DRY_RUN; then echo "  [dry-run] container run --rm --entrypoint kubeadm ${NODE_IMAGE} config images list --kubernetes-version ${NODE_IMAGE##*:}"
+  elif [ -z "$cp" ]; then warn "could not ask kubeadm in ${NODE_IMAGE} for its control-plane images; kubeadm init may try to pull them"
+  else
+    # shellcheck disable=SC2086
+    mac_pull $cp || warn "some control-plane images are missing on the Mac: kubeadm init will fail on nodes without internet"
+  fi
+  # shellcheck disable=SC2046
+  mac_pull $(manifest_images "$1") $(script_images | grep -v -x -e "$NODE_IMAGE" -e "$REGISTRY_IMAGE") || true
+}
+PREFETCH_PID=""
+prefetch_pass() { # one pass: fix every pod stuck pulling an image
+  local line ns pod owner item reason img pulled fixed=0
+  kubectl get pods -A -o jsonpath='{range .items[*]}{.metadata.namespace}{" "}{.metadata.name}{" "}{.metadata.ownerReferences[0].kind}{"-"}{range .status.initContainerStatuses[*]}{" "}{.state.waiting.reason}{"="}{.image}{end}{range .status.containerStatuses[*]}{" "}{.state.waiting.reason}{"="}{.image}{end}{"\n"}{end}' 2>/dev/null \
+  | grep -E '(ErrImagePull|ImagePullBackOff)=' | while read -r ns pod owner rest; do
+      pulled=false
+      for item in $rest; do
+        reason="${item%%=*}"; img="${item#*=}"
+        case "$reason" in ErrImagePull|ImagePullBackOff) ;; *) continue;; esac
+        grep -qxF "$img" "$STATE_DIR/prefetch-failed" 2>/dev/null && continue   # warned once already
+        if mac_pull "$img"; then pulled=true; else echo "$img" >> "$STATE_DIR/prefetch-failed"; fi
+      done
+      if $pulled && [ "$owner" != "-" ]; then
+        kubectl -n "$ns" delete pod "$pod" --wait=false >/dev/null 2>&1 && ok "restarted ${ns}/${pod} with the image from the Mac"
+      fi
+    done
+  return 0
+}
+prefetch_watch_start() {
+  [ "$PREFETCH_IMAGES" = on ] && ! $DRY_RUN || return 0
+  mkdir -p "$STATE_DIR"; rm -f "$STATE_DIR/prefetch-failed"
+  ( trap - ERR; set +e; while true; do prefetch_pass; sleep 10; done ) &
+  PREFETCH_PID=$!
+  trap 'prefetch_watch_stop' EXIT
+  ok "watching for pods that can't pull images (pulled on the Mac instead)"
+}
+prefetch_watch_stop() { [ -z "$PREFETCH_PID" ] || { kill "$PREFETCH_PID" 2>/dev/null || true; PREFETCH_PID=""; }; }
+
+# Can pods on the nodes reach the internet? Reported for the local profile only.
+node_egress_check() {
+  [ "$CLUSTER_PROFILE" = local ] && ! $DRY_RUN || return 0
+  local code
+  code=$(probe_run default "curl -s -m 5 -o /dev/null -w '%{http_code}' https://registry.k8s.io/v2/ || echo 000" 2>&1 | tail -1)
+  case "$code" in
+    [1-5][0-9][0-9]) ok "nodes can reach the internet (registry.k8s.io: HTTP ${code})";;
+    000) if [ "$PREFETCH_IMAGES" = on ]; then ok "nodes have no internet access: images come from the Mac (--prefetch-images on)"
+         else bad "nodes have no internet access and --prefetch-images is off: pods can't pull images. Rerun with --prefetch-images on"; PRE_FAIL=1; fi;;
+    *)   warn "could not test the nodes' internet access (${code}). If pods stay in ImagePullBackOff, rerun with --prefetch-images on";;
+  esac
+}
+
 # ----------------------------- cluster profile -------------------------------
 # local:      the Apple container cluster on this Mac. The installer owns the cluster's
 #             settings: node image >= v1.37 and Cilium when creating, the local registry
@@ -1805,7 +1916,14 @@ resolve_cluster_profile() {
       die "--llm host is Ollama on this Mac, which a datacenter cluster can't reach; use --llm external --llm-url URL, --llm cluster, or set --llm-host-ip"
     fi
   fi
+  if [ "$PREFETCH_IMAGES" = auto ]; then
+    if [ "$CLUSTER_PROFILE" = local ] && $SHARED_IMAGE_STORE; then PREFETCH_IMAGES=on; else PREFETCH_IMAGES=off; fi
+  elif [ "$PREFETCH_IMAGES" = on ]; then
+    [ "$CLUSTER_PROFILE" = local ] || die "--prefetch-images on is for the local Apple container cluster (datacenter nodes pull from your registries)"
+    $SHARED_IMAGE_STORE || die "--prefetch-images on needs the shared image store (drop --no-shared-image-store)"
+  fi
   log "Cluster profile: ${CLUSTER_PROFILE} (${why})"
+  [ "$PREFETCH_IMAGES" = on ] && ok "images: pulled on the Mac and shared with the nodes (nodes need no internet)"
   if [ "$CLUSTER_PROFILE" = local ]; then
     ok "local cluster settings: registry ${REGISTRY_MODE}, storage ${STORAGE}$($CREATE_CLUSTER && echo ", node image ${NODE_IMAGE}, CNI ${CNI}")"
   else
@@ -2954,6 +3072,9 @@ main() {
     verify) $MODEL_SET || MODEL=""; check_images; verify_model_path || exit 1; verify_storage || exit 1; [ "$ARCH_FAIL" -eq 0 ] || exit 1; return;;
     verify-storage) verify_storage || exit 1; return;;
     wif-info) wif_info; return;;
+    node-images) PREFETCH_IMAGES=on; have container || die "node-images needs Apple's container CLI"
+                 mkdir -p "$STATE_DIR"; rm -f "$STATE_DIR/prefetch-failed"
+                 log "Pulling on the Mac the images pods can't pull"; prefetch_pass; ok "done"; return;;
   esac
 
   resolve_cluster_profile
@@ -2968,6 +3089,7 @@ main() {
     return
   fi
 
+  prefetch_watch_start
   if $REGISTRY; then setup_registry; fi
   preflight
   check_images

@@ -45,6 +45,8 @@ COMMANDS
   verify-storage           only the storage check
   check-images [IMG...]    check images have a variant for the cluster's CPU (arm64)
   push-image IMG           copy an image into the local registry
+  node-images              nodes without internet: pull on the Mac every image a pod can't
+                           pull and restart those pods (e.g. after deploying an example)
   models                   list suggested local models
   status                   kubecontext and pods of every component namespace
   example list             list example plugins and their actions
@@ -244,7 +246,7 @@ cmd_version() {
 }
 
 case "$CMD" in
-  install|preflight|verify|verify-storage|check-images|push-image|models) installer "$CMD" "$@";;
+  install|preflight|verify|verify-storage|check-images|push-image|models|node-images) installer "$CMD" "$@";;
   example|examples)
     case "${1:-list}" in
       list|ls) example_list;;
