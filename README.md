@@ -41,6 +41,10 @@ kubectl apply -f examples/hello/agent-claude.yaml   # same agent on Claude (need
 ./agentpocctl example pod-security offender
 ./agentpocctl example pod-security scan
 
+# Resource savings: same agents as one Deployment each vs on Agent Substrate, with dashboard + $
+./agentpocctl example agent-savings monitoring && ./agentpocctl example agent-savings up
+./agentpocctl example agent-savings run
+
 # Agent Gateway showcase: guardrails, rate/token limits, failover, JWT, MCP, A2A, tracing
 ./examples/agentgateway-showcase/showcase.sh --pause
 ```
@@ -132,6 +136,15 @@ uses its own gateway route and agent, then cleans up. Pick demos with `--only`/`
 skip hosted-key demos with `--cloud off`, use `--mode curl` for a quick gateway-only run,
 `--context` for another cluster, `--dry-run` to see the manifests. See its
 [README](examples/agentgateway-showcase/README.md).
+
+## Example: Agent Substrate savings
+
+[`examples/agent-savings/`](examples/agent-savings/) runs the same agents two ways, one
+always-on Deployment per agent and kagent Agents on Agent Substrate, puts load on both, and
+measures pods, CPU and memory (requested and used) with Prometheus (kube-state-metrics,
+cAdvisor, a small exporter). A Grafana dashboard shows them side by side, and a cost model
+prices them and projects to larger fleets, tagging every number as measured, price or
+assumed. See its [README](examples/agent-savings/README.md).
 
 ## Claude credentials (`--anthropic-auth`)
 

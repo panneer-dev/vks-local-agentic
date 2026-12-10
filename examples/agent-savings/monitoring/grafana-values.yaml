@@ -1,0 +1,19 @@
+# grafana/grafana with the Prometheus datasource and the agent-savings dashboard
+# provisioned. deploy.sh creates ConfigMap agent-savings-dashboard from dashboard.json.
+# Override with AGENT_SAVINGS_GRAFANA_VALUES=FILE.
+persistence: {enabled: false}
+resources: {requests: {cpu: 50m, memory: 128Mi}, limits: {memory: 512Mi}}
+datasources:
+  datasources.yaml:
+    apiVersion: 1
+    datasources:
+    - {name: Prometheus, uid: prometheus, type: prometheus, isDefault: true,
+       url: "__PROMETHEUS_URL__"}
+dashboardProviders:
+  dashboardproviders.yaml:
+    apiVersion: 1
+    providers:
+    - {name: agent-savings, folder: Agent savings, type: file, disableDeletion: false,
+       options: {path: /var/lib/grafana/dashboards/agent-savings}}
+dashboardsConfigMaps:
+  agent-savings: agent-savings-dashboard

@@ -1,0 +1,59 @@
+# Mode A: one agent = one always-on Deployment + Service ("agents as plain pods").
+# deploy.sh renders this once per agent, replacing the __PLACEHOLDERS__. The pod keeps its
+# requests reserved 24/7 whether or not anyone talks to the agent; that reservation is
+# what nodes are sized (and on GKE Autopilot / Fargate, billed) by.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: __NAME__
+  namespace: __NS__
+  labels: &labels
+    agentpoc.dev/demo: agent-savings
+    agentpoc.dev/savings-mode: pods
+    app.kubernetes.io/name: __NAME__
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app.kubernetes.io/name: __NAME__}
+  template:
+    metadata:
+      labels: *labels
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {runAsNonRoot: true, runAsUser: 65534, seccompProfile: {type: RuntimeDefault}}
+      containers:
+      - name: agent
+        image: __IMAGE__
+        command: ["python3", "-u", "/app/mini_agent.py"]
+        env:
+        - {name: AGENT_NAME, value: __NAME__}
+        - {name: MODEL_URL, value: "__AGW_URL__"}
+        - {name: MODEL, value: "__MODEL__"}
+        - {name: BALLAST_MB, value: "__BALLAST_MB__"}
+        - name: MODEL_API_KEY
+          valueFrom: {secretKeyRef: {name: agentgateway-client-key, key: API_KEY}}
+        - name: SYSTEM_PROMPT
+          valueFrom: {configMapKeyRef: {name: agent-savings-prompt, key: prompt}}
+        ports: [{name: http, containerPort: 8080}]
+        readinessProbe: {httpGet: {path: /healthz, port: http}, periodSeconds: 10}
+        resources:
+          requests: {cpu: "__CPU_REQUEST__", memory: "__MEMORY_REQUEST__"}
+          limits: {memory: "__MEMORY_LIMIT__"}
+        securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+        volumeMounts: [{name: app, mountPath: /app, readOnly: true}]
+      volumes:
+      - name: app
+        configMap: {name: agent-savings-runtime}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: __NAME__
+  namespace: __NS__
+  labels: {agentpoc.dev/demo: agent-savings, agentpoc.dev/savings-mode: pods}
+spec:
+  selector: {app.kubernetes.io/name: __NAME__}
+  ports: [{name: http, port: 8080, targetPort: http}]

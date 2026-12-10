@@ -1,0 +1,129 @@
+# Prometheus recording rules for the agent-savings benchmark. Inputs are standard:
+# kube-state-metrics (requests, pod phase), cAdvisor via the kubelet (usage), plus
+# savings-exporter (which pod belongs to which mode, agent counts, prices).
+# Load them into any Prometheus (rule_files) if you bring your own; deploy.sh's
+# 'monitoring' action embeds this file into the Prometheus chart values.
+#
+# Cost here = what pods RESERVE (requests) x price. That is what node pools are sized by
+# and what request-billed platforms (GKE Autopilot, EKS Fargate) charge. The *_used rules
+# price measured usage instead, as the lower bound a perfectly bin-packed cluster would pay.
+groups:
+- name: agent-savings
+  interval: 30s
+  rules:
+  # pod -> (mode, role), with the exporter's target_* labels mapped back to namespace/pod
+  - record: agent_savings:pod_role
+    expr: |
+      max by (namespace, pod, mode, role) (
+        label_replace(label_replace(agent_savings_pod_role,
+          "namespace", "$1", "target_namespace", "(.+)"), "pod", "$1", "target_pod", "(.+)"))
+  - record: agent_savings:pod_role_running
+    expr: |
+      agent_savings:pod_role
+        * on (namespace, pod) group_left ()
+      max by (namespace, pod) (kube_pod_status_phase{phase="Running"})
+
+  # ---- per role --------------------------------------------------------------
+  - record: agent_savings:pods_running:by_role
+    expr: sum by (mode, role) (agent_savings:pod_role_running)
+  - record: agent_savings:cpu_requests_cores:by_role
+    expr: |
+      sum by (mode, role) (
+        kube_pod_container_resource_requests{resource="cpu"}
+          * on (namespace, pod) group_left (mode, role) agent_savings:pod_role_running)
+  - record: agent_savings:memory_requests_bytes:by_role
+    expr: |
+      sum by (mode, role) (
+        kube_pod_container_resource_requests{resource="memory"}
+          * on (namespace, pod) group_left (mode, role) agent_savings:pod_role_running)
+  - record: agent_savings:cpu_used_cores:by_role
+    expr: |
+      sum by (mode, role) (
+        rate(container_cpu_usage_seconds_total{container!="", container!="POD"}[2m])
+          * on (namespace, pod) group_left (mode, role) agent_savings:pod_role_running)
+  - record: agent_savings:memory_used_bytes:by_role
+    expr: |
+      sum by (mode, role) (
+        container_memory_working_set_bytes{container!="", container!="POD"}
+          * on (namespace, pod) group_left (mode, role) agent_savings:pod_role_running)
+
+  # ---- per mode (pods | substrate | substrate-shared) -------------------------
+  - record: agent_savings:pods_running:by_mode
+    expr: sum by (mode) (agent_savings:pods_running:by_role)
+  - record: agent_savings:cpu_requests_cores:by_mode
+    expr: sum by (mode) (agent_savings:cpu_requests_cores:by_role)
+  - record: agent_savings:memory_requests_bytes:by_mode
+    expr: sum by (mode) (agent_savings:memory_requests_bytes:by_role)
+  - record: agent_savings:cpu_used_cores:by_mode
+    expr: sum by (mode) (agent_savings:cpu_used_cores:by_role)
+  - record: agent_savings:memory_used_bytes:by_mode
+    expr: sum by (mode) (agent_savings:memory_used_bytes:by_role)
+  - record: agent_savings:agents:by_mode
+    expr: max by (mode) (agent_savings_agents)
+
+  # ---- dollars ---------------------------------------------------------------
+  - record: agent_savings:cost_usd_per_hour:by_mode
+    expr: |
+      agent_savings:cpu_requests_cores:by_mode
+        * on () group_left () max(agent_savings_price_usd{resource="cpu_core_hour"})
+      + agent_savings:memory_requests_bytes:by_mode / 1073741824
+        * on () group_left () max(agent_savings_price_usd{resource="memory_gib_hour"})
+  - record: agent_savings:cost_used_usd_per_hour:by_mode
+    expr: |
+      agent_savings:cpu_used_cores:by_mode
+        * on () group_left () max(agent_savings_price_usd{resource="cpu_core_hour"})
+      + agent_savings:memory_used_bytes:by_mode / 1073741824
+        * on () group_left () max(agent_savings_price_usd{resource="memory_gib_hour"})
+  - record: agent_savings:cost_usd_per_month:by_mode
+    expr: agent_savings:cost_usd_per_hour:by_mode * 730
+  - record: agent_savings:cost_usd_per_agent_month:by_mode
+    expr: agent_savings:cost_usd_per_month:by_mode / on (mode) agent_savings:agents:by_mode
+  # paid for but not used: requests minus usage, priced
+  - record: agent_savings:idle_cost_usd_per_month:by_mode
+    expr: (agent_savings:cost_usd_per_hour:by_mode - agent_savings:cost_used_usd_per_hour:by_mode) * 730
+
+# ---- OpenCost: $ from CPU and memory allocation -----------------------------
+# OpenCost (installed by 'deploy.sh monitoring') prices every container by its allocation,
+# max(request, usage), at the node's $/vCPU-hour and $/GiB-hour (custom pricing = the same
+# prices as above). These rules split its numbers by mode, so the dashboard and report can
+# show OpenCost's $ next to the requests x price rules.
+- name: agent-savings-opencost
+  interval: 1m
+  rules:
+  - record: agent_savings:opencost_cpu_usd_per_hour:by_mode
+    expr: |
+      sum by (mode) (
+        (container_cpu_allocation * on (node) group_left () max by (node) (node_cpu_hourly_cost))
+          * on (namespace, pod) group_left (mode) agent_savings:pod_role_running)
+  - record: agent_savings:opencost_memory_usd_per_hour:by_mode
+    expr: |
+      sum by (mode) (
+        (container_memory_allocation_bytes / 1073741824 * on (node) group_left () max by (node) (node_ram_hourly_cost))
+          * on (namespace, pod) group_left (mode) agent_savings:pod_role_running)
+  - record: agent_savings:opencost_usd_per_hour:by_mode
+    expr: agent_savings:opencost_cpu_usd_per_hour:by_mode + agent_savings:opencost_memory_usd_per_hour:by_mode
+  - record: agent_savings:opencost_usd_per_month:by_mode
+    expr: agent_savings:opencost_usd_per_hour:by_mode * 730
+  - record: agent_savings:opencost_usd_per_agent_month:by_mode
+    expr: agent_savings:opencost_usd_per_month:by_mode / on (mode) agent_savings:agents:by_mode
+
+# ---- nodes each mode needs on its own --------------------------------------
+# Requests packed onto the node shape savings-exporter publishes (NODE_* settings: an
+# ASSUMED shape, default 4 vCPU / 16 GiB, 85% packable, 110 pods with 10 for system pods).
+- name: agent-savings-nodes
+  interval: 30s
+  rules:
+  - record: agent_savings:nodes_for_cpu:by_mode
+    expr: |
+      agent_savings:cpu_requests_cores:by_mode / on () group_left ()
+        (max(agent_savings_node_shape{resource="cpu_cores"}) * max(agent_savings_node_shape{resource="packable_fraction"}))
+  - record: agent_savings:nodes_for_memory:by_mode
+    expr: |
+      agent_savings:memory_requests_bytes:by_mode / on () group_left ()
+        (max(agent_savings_node_shape{resource="memory_bytes"}) * max(agent_savings_node_shape{resource="packable_fraction"}))
+  - record: agent_savings:nodes_for_pods:by_mode
+    expr: |
+      agent_savings:pods_running:by_mode / on () group_left ()
+        (max(agent_savings_node_shape{resource="pods"}) - max(agent_savings_node_shape{resource="system_pods"}))
+  - record: agent_savings:nodes_needed:by_mode
+    expr: ceil(max by (mode) ({__name__=~"agent_savings:nodes_for_(cpu|memory|pods):by_mode"}))

@@ -1,0 +1,73 @@
+# savings-exporter: publishes which pods belong to which mode (see runtime/savings_exporter.py)
+# and the prices the cost recording rules use. Read-only RBAC.
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: savings-exporter, namespace: __NS__, labels: {agentpoc.dev/demo: agent-savings}}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: agent-savings-exporter, labels: {agentpoc.dev/demo: agent-savings}}
+rules:
+- {apiGroups: [""], resources: [pods], verbs: [get, list]}
+- {apiGroups: [apps], resources: [deployments], verbs: [get, list]}
+- {apiGroups: [ate.dev], resources: [workerpools, actors], verbs: [get, list]}
+- {apiGroups: [api.kagent.dev], resources: [agents], verbs: [get, list]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: agent-savings-exporter, labels: {agentpoc.dev/demo: agent-savings}}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: agent-savings-exporter}
+subjects: [{kind: ServiceAccount, name: savings-exporter, namespace: __NS__}]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: savings-exporter, namespace: __NS__, labels: {agentpoc.dev/demo: agent-savings}}
+rules:
+- {apiGroups: [""], resources: [configmaps], resourceNames: [agent-savings-latency], verbs: [get]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: savings-exporter, namespace: __NS__, labels: {agentpoc.dev/demo: agent-savings}}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: savings-exporter}
+subjects: [{kind: ServiceAccount, name: savings-exporter, namespace: __NS__}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: savings-exporter
+  namespace: __NS__
+  labels: {agentpoc.dev/demo: agent-savings, app.kubernetes.io/name: savings-exporter}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app.kubernetes.io/name: savings-exporter}}
+  template:
+    metadata:
+      labels: {agentpoc.dev/demo: agent-savings, app.kubernetes.io/name: savings-exporter}
+      annotations: {prometheus.io/scrape: "true", prometheus.io/port: "9101"}
+    spec:
+      serviceAccountName: savings-exporter
+      securityContext: {runAsNonRoot: true, runAsUser: 65534, seccompProfile: {type: RuntimeDefault}}
+      containers:
+      - name: exporter
+        image: __IMAGE__
+        command: ["python3", "-u", "/app/savings_exporter.py"]
+        env:
+        - {name: KAGENT_NS, value: "__KAGENT_NS__"}
+        - {name: SUBSTRATE_NS, value: "__SUBSTRATE_NS__"}
+        - {name: WORKER_POD_SELECTOR, value: "__WORKER_POD_SELECTOR__"}
+        - {name: PRICE_CPU_CORE_HOUR, value: "__PRICE_CPU__"}
+        - {name: PRICE_MEMORY_GIB_HOUR, value: "__PRICE_MEM__"}
+        - {name: PRICE_STORAGE_GB_MONTH, value: "__PRICE_STORAGE__"}
+        - {name: NODE_CPU, value: "__NODE_CPU__"}
+        - {name: NODE_MEMORY_GIB, value: "__NODE_MEMORY_GIB__"}
+        - {name: NODE_PODS, value: "__NODE_PODS__"}
+        - {name: NODE_PACKABLE, value: "__NODE_PACKABLE__"}
+        - name: POD_NAMESPACE
+          valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
+        ports: [{name: metrics, containerPort: 9101}]
+        resources: {requests: {cpu: 10m, memory: 32Mi}, limits: {memory: 64Mi}}
+        securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+        volumeMounts: [{name: app, mountPath: /app, readOnly: true}]
+      volumes:
+      - name: app
+        configMap: {name: agent-savings-runtime}
