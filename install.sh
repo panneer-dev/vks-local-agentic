@@ -14,7 +14,7 @@ set -Eeuo pipefail
 # ----------------------------- pinned versions -------------------------------
 # Override any of these through the environment, e.g. KAGENT_VERSION=1.0.2 ./install.sh
 # Checked against upstream docs on 2026-12-05.
-INSTALLER_REV="2026-12-10.4"   # bumped on every change; printed at start and by 'agentpocctl version'
+INSTALLER_REV="2026-12-10.5"   # bumped on every change; printed at start and by 'agentpocctl version'
 : "${KAGENT_VERSION:=1.0.1}"                 # kagent CLI + charts (kagent.dev/docs/kagent/latest/setup/installation)
 : "${NODE_IMAGE:=docker.io/kindest/node:v1.37.0}" # `container cluster` defaults to v1.35.x; kagent 1.0 / Substrate 1.0 need 1.37+
 : "${MIN_CONTAINER_VERSION:=1.7.1}"          # apple/container with the `container cluster` command (renamed from `k8s`)
@@ -896,19 +896,31 @@ create_cluster() {
       # kubeVersion check. Tell it the node image's version instead.
       local kube_ver="${NODE_IMAGE##*:}"
       case "$kube_ver" in v[0-9]*.[0-9]*) ;; *) kube_ver="v1.37.0";; esac
-      if $DRY_RUN; then echo "  [dry-run] helm template cilium cilium/cilium --version ${CILIUM_VERSION} --kube-version ${kube_ver} --set ipam.mode=kubernetes > ${cni_file}"
+      # Nodes without internet get Cilium's images preloaded by tag: reference them by tag too.
+      local cilium_set=(--set ipam.mode=kubernetes)
+      [ "$PREFETCH_IMAGES" = on ] && cilium_set+=(--set image.useDigest=false --set operator.image.useDigest=false --set envoy.image.useDigest=false)
+      if $DRY_RUN; then echo "  [dry-run] helm template cilium cilium/cilium --version ${CILIUM_VERSION} --kube-version ${kube_ver} ${cilium_set[*]} > ${cni_file}"
       else
-        if [ -n "$VALUES_CILIUM" ]; then
-          helm template cilium cilium/cilium --version "$CILIUM_VERSION" --kube-version "$kube_ver" --namespace kube-system \
-            --set ipam.mode=kubernetes -f "$VALUES_CILIUM" > "$cni_file"
-        else
-          helm template cilium cilium/cilium --version "$CILIUM_VERSION" --kube-version "$kube_ver" --namespace kube-system \
-            --set ipam.mode=kubernetes > "$cni_file"
-        fi
+        helm template cilium cilium/cilium --version "$CILIUM_VERSION" --kube-version "$kube_ver" --namespace kube-system \
+          "${cilium_set[@]}" ${VALUES_CILIUM:+-f "$VALUES_CILIUM"} > "$cni_file"
       fi
       set -- "$@" --cni "$cni_file"
     fi
-    [ "$PREFETCH_IMAGES" = on ] && prefetch_cluster_images "${cni_file:-}"
+    if [ "$PREFETCH_IMAGES" = on ]; then
+      prefetch_cluster_images "${cni_file:-}"
+      # kubeadm init inside the node doesn't see the shared image store (seen on a Mac
+      # whose nodes have no internet: it hung pulling images the Mac had). So bake the
+      # images into a node image of our own, imported into the node's containerd at boot.
+      local preload_img a args=() next=false
+      if preload_img=$(build_preload_node_image "${cni_file:-}"); then
+        for a in "$@"; do if $next; then args+=("$preload_img"); next=false; else args+=("$a"); fi
+          [ "$a" = "--node-image" ] && next=true; done
+        set -- "${args[@]}"
+        ok "node image ${preload_img} (${NODE_IMAGE} + control-plane and CNI images)"
+      else
+        warn "could not build a node image with the images preloaded; using ${NODE_IMAGE} (kubeadm init may hang without internet)"
+      fi
+    fi
     if $DRY_RUN; then run container cluster create "$@"
     else
       # Keep the full output: kubeadm's error is long and terminals cut it off.
@@ -1849,6 +1861,49 @@ prefetch_cluster_images() { # prefetch_cluster_images <cni-manifest-or-empty>
   # shellcheck disable=SC2046
   mac_pull $(manifest_images "$1") $(script_images | grep -v -x -e "$NODE_IMAGE" -e "$REGISTRY_IMAGE") || true
 }
+# FROM NODE_IMAGE + image tarballs + a containerd drop-in that imports them right after
+# containerd starts (before kubeadm runs). Prints the new image's name.
+PRELOAD_TAG_PREFIX="${PRELOAD_TAG_PREFIX:-localhost/kagent-local/node}"
+build_preload_node_image() { # build_preload_node_image <cni-manifest-or-empty>
+  local dir="$STATE_DIR/node-image" imgs img n=0 repo tag sum
+  imgs=$( { $DRY_RUN || control_plane_images; manifest_images "$1"; } | sed 's/@sha256:.*//' | sort -u)
+  sum=$(printf '%s\n%s\n' "$NODE_IMAGE" "$imgs" | cksum | cut -d' ' -f1)
+  tag="${PRELOAD_TAG_PREFIX}:${NODE_IMAGE##*:}-${sum}"
+  if $DRY_RUN; then
+    echo "  [dry-run] container image save each image -> ${dir}/images/*.tar; container build -t ${tag} ${dir}" >&2
+    echo "$tag"; return 0
+  fi
+  if mac_has_image "$tag"; then echo "$tag"; return 0; fi
+  log "Building node image ${tag} with the images preloaded" >&2
+  rm -rf "$dir"; mkdir -p "$dir/images"
+  {
+    echo '#!/bin/sh'
+    echo '# imported into containerd (namespace k8s.io) at boot, before kubeadm runs'
+    echo 'for i in $(seq 1 60); do ctr version >/dev/null 2>&1 && break; sleep 1; done'
+  } > "$dir/preload.sh"
+  for img in $imgs; do
+    n=$((n+1)); repo="${img%:*}"; case "$repo" in */*) ;; *) repo="docker.io/library/${repo}";; esac
+    mac_has_image "$img" || mac_pull "$img" >&2 || return 1
+    container image save --output "$dir/images/${n}.tar" "$img" >/dev/null 2>&1 \
+      || { warn "container image save ${img} failed" >&2; return 1; }
+    echo "ctr -n k8s.io images import --base-name '${repo}' /kind/preload/${n}.tar >/dev/null 2>&1 || ctr -n k8s.io images import /kind/preload/${n}.tar >/dev/null 2>&1 || echo 'preload failed: ${img}' >&2" >> "$dir/preload.sh"
+  done
+  cat > "$dir/50-kagent-local-preload.conf" <<'EOF'
+[Service]
+ExecStartPost=/bin/sh /kind/preload/preload.sh
+EOF
+  cat > "$dir/Dockerfile" <<EOF
+FROM ${NODE_IMAGE}
+COPY images/ /kind/preload/
+COPY preload.sh /kind/preload/preload.sh
+COPY 50-kagent-local-preload.conf /etc/systemd/system/containerd.service.d/50-kagent-local-preload.conf
+EOF
+  if ! container build --tag "$tag" --file "$dir/Dockerfile" "$dir" > "$STATE_DIR/node-image-build.log" 2>&1; then
+    warn "container build failed; see $STATE_DIR/node-image-build.log" >&2; return 1
+  fi
+  echo "$tag"
+}
+
 PREFETCH_PID=""
 prefetch_pass() { # one pass: fix every pod stuck pulling an image
   local line ns pod owner item reason img pulled fixed=0
