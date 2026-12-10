@@ -1,25 +1,53 @@
 #!/usr/bin/env bash
 # Deploy and run the pod security inspector (kagent + Agent Substrate + Agent Gateway).
 #
-#   ./deploy.sh up            render from config.env + policy.conf + prompt.md and apply
-#   ./deploy.sh offender      the harmless demo offender workloads
-#   ./deploy.sh scan [TASK]   ask the agent now (default: SCAN_TASK)
-#   ./deploy.sh report        latest live report (ConfigMap) and latest scheduled report
-#   ./deploy.sh logs          follow the live watcher's log
-#   ./deploy.sh truth         raw pod fields from kubectl, to check the agent's report
-#   ./deploy.sh render [DIR]  write the manifests to DIR (default ./rendered), apply nothing
-#   ./deploy.sh config        print the effective options and enabled checks
-#   ./deploy.sh down          remove everything this example created
-#   ./deploy.sh help          this text
+#   ./deploy.sh ACTION [--option value ...]      ./deploy.sh --help  (every option + examples)
 #
-# Options, highest precedence first: environment variables; POD_SECURITY_<KEY>=value lines
-# in the shared file $AGENTPOC_CONFIG (set by agentpocctl); config.env (CONFIG=other.env
-# to use another file). Works with the bash 3.2 that ships with macOS.
+#   up            render from config.env + policy.conf + prompt.md and apply
+#   offender      the harmless demo offender workloads
+#   scan [TASK]   ask the agent now (default: --scan-task)
+#   report        latest live report (ConfigMap) and latest scheduled report
+#   logs          follow the live watcher's log
+#   truth         raw pod fields from kubectl, to check the agent's report
+#   render [DIR]  write the manifests to DIR (default ./rendered), apply nothing
+#   config        print the effective options and enabled checks
+#   down          remove everything this example created
+#   help          this text
+#
+# Every key in config.env is also a flag: SCAN_MODE -> --scan-mode, WATCH_SHARDS ->
+# --watch-shards (also --key=value). Precedence, highest first: flags; environment
+# variables; POD_SECURITY_<KEY>=value lines in the shared file $AGENTPOC_CONFIG (set by
+# agentpocctl); config.env (--config FILE or CONFIG=other.env for another file).
+# --context CTX picks the kube context. Works with the bash 3.2 that ships with macOS.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 
-usage() { sed -n '2,17p' "$HERE/deploy.sh" | sed 's/^# \{0,1\}//'; }
+usage() {
+  awk 'NR>1 && /^#/ {sub(/^# ?/, ""); print; next} NR>1 {exit}' "$HERE/deploy.sh"
+  printf '\nOptions (flag, default from %s):\n' "${CONFIG:-config.env}"
+  # one line per config.env key: --flag  default  # comment
+  sed -n 's/^\([A-Z][A-Z0-9_]*\)="\${[A-Z0-9_]*:-\(.*\)}"[[:space:]]*\(#.*\)\{0,1\}$/\1|\2|\3/p' "${CONFIG:-$HERE/config.env}" \
+    | while IFS='|' read -r key def cmt; do
+        printf '  --%-28s %s%s\n' "$(echo "$key" | tr 'A-Z_' 'a-z-')" "${def:-\"\"}" "${cmt:+   ${cmt}}"
+      done
+  cat <<'EOF_EX'
+  --config FILE                  another config.env
+  --context CTX                  kube context
+
+Examples
+  ./deploy.sh up                                              # live scanning, defaults
+  ./deploy.sh up --scan-mode live,scheduled --scan-schedule '*/30 * * * *'
+  ./deploy.sh up --scan-namespaces team-a,team-b --rbac-scope namespaces --min-severity HIGH
+  ./deploy.sh up --admission warn --admission-min-severity CRITICAL
+  ./deploy.sh up --tools-replicas 2 --tools-hpa on --watch-shards 2
+  ./deploy.sh up --model-config existing-gateway --harness my-bigger-pool
+  ./deploy.sh offender && ./deploy.sh scan "Check the demo-offender namespace only"
+  ./deploy.sh render ./out --scan-mode ondemand --events off
+  ./deploy.sh config --min-severity LOW
+  agentpocctl example pod-security up --scan-mode live --admission audit
+EOF_EX
+}
 
 # Example-specific settings: POD_SECURITY_FOO=bar sets FOO. They come from the shared
 # agentpocctl file ($AGENTPOC_CONFIG) and then from the environment (env wins), and they
@@ -42,7 +70,35 @@ load_shared_config() {
     printf -v "${var#POD_SECURITY_}" '%s' "${!var}"
   done
 }
+# Flags: --some-key VALUE (or --some-key=VALUE) sets SOME_KEY for any key in config.env.
+ACTION=""; ACTION_ARGS=(); FLAG_SETS=()
+cfg_keys() { sed -n 's/^\([A-Z][A-Z0-9_]*\)=.*/\1/p' "${CONFIG:-$HERE/config.env}"; }
+parse_args() {
+  local arg val key passthru=false
+  while [ $# -gt 0 ]; do
+    arg="$1"; shift
+    if $passthru; then ACTION_ARGS+=("$arg"); continue; fi
+    case "$arg" in
+      --) passthru=true; continue;;
+      -h|--help) ACTION=help; continue;;
+      --*)
+        val=""; key="${arg#--}"
+        case "$key" in *=*) val="${key#*=}"; key="${key%%=*}";;
+          *) [ $# -gt 0 ] || { printf 'flag %s needs a value (./deploy.sh --help)\n' "$arg" >&2; exit 2; }; val="$1"; shift;; esac
+        key="$(echo "$key" | tr 'a-z-' 'A-Z_')"
+        case "$key" in
+          CONFIG) CONFIG="$val"; continue;;
+          CONTEXT) FLAG_SETS+=("KUBE_CONTEXT=$val"); continue;;
+        esac
+        cfg_keys | grep -qx "$key" || { printf 'unknown option %s (./deploy.sh --help lists them)\n' "$arg" >&2; exit 2; }
+        FLAG_SETS+=("${key}=${val}"); continue;;
+    esac
+    if [ -z "$ACTION" ]; then ACTION="$arg"; else ACTION_ARGS+=("$arg"); fi
+  done
+}
+parse_args "$@"
 load_shared_config
+for kv in ${FLAG_SETS[@]+"${FLAG_SETS[@]}"}; do printf -v "${kv%%=*}" '%s' "${kv#*=}"; done
 # shellcheck source=config.env
 . "${CONFIG:-$HERE/config.env}"
 
@@ -944,16 +1000,17 @@ cmd_down() {
   k delete rolebinding,role -A -l "$INSTANCE" --ignore-not-found
 }
 
-case "${1:-help}" in
+set -- ${ACTION_ARGS[@]+"${ACTION_ARGS[@]}"}
+case "${ACTION:-help}" in
   up) cmd_up ;;
   offender) cmd_offender ;;
-  scan) shift; cmd_scan "$@" ;;
+  scan) cmd_scan "$@" ;;
   report) cmd_report ;;
   logs) cmd_logs ;;
   truth) cmd_truth ;;
-  render) shift; cmd_render "${1:-}" ;;
+  render) cmd_render "${1:-}" ;;
   config) validate; cmd_config ;;
   down) cmd_down ;;
-  help|-h|--help) usage ;;
-  *) usage >&2; exit 2 ;;
+  help) usage ;;
+  *) printf 'unknown action %s\n\n' "$ACTION" >&2; usage >&2; exit 2 ;;
 esac

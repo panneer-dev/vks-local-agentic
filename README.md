@@ -79,6 +79,11 @@ agentpocctl [--config FILE] [--profile NAME] [--context CTX] <command> [args]
   switching your current context. `install` and `preflight` always use the current context
   (or `--create-cluster`).
 
+**Flags everywhere.** The installer, agentpocctl and every example take command-line flags
+with `--help` (`agentpocctl help`, `agentpocctl install --help`,
+`agentpocctl example NAME --help`); config-file keys and environment variables still work,
+and flags win over them. Put the action first: `agentpocctl example NAME ACTION [flags]`.
+
 **Example plugins.** An example is any directory with a `deploy.sh`, under `examples/` or in
 `AGENTPOC_EXAMPLES_PATH` (colon-separated, for your own repos).
 - An optional `example.env` holds `DESCRIPTION="..."` and `ACTIONS="up scan ..."`; unknown
