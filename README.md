@@ -201,6 +201,16 @@ cAdvisor, a small exporter). A Grafana dashboard shows them side by side, and a 
 prices them and projects to larger fleets, tagging every number as measured, price or
 assumed. See its [README](examples/agent-savings/README.md).
 
+## Example: kagent Agent Builder lab
+
+[`examples/agent-builder/`](examples/agent-builder/) is the Agent Builder walkthrough as
+code: an Open-Meteo weather MCP server in its own namespace, a `weather-agent` built from a
+reusable AgentTemplate, a `weekend-weather-planner` that calls it as a subagent, and a
+`commute-weather-assistant`, all using the Agent Gateway ModelConfig. An optional second
+WorkerPool + Harness (`--pool on`) shows agents on their own Substrate pool. Run it with
+`agentpocctl example agent-builder up`, then `demo`. See its
+[README](examples/agent-builder/README.md).
+
 ## Claude credentials (`--anthropic-auth`)
 
 Agents and kagent never see a Claude credential: their ModelConfig carries a placeholder and
