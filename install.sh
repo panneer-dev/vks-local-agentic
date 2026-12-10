@@ -14,7 +14,7 @@ set -Eeuo pipefail
 # ----------------------------- pinned versions -------------------------------
 # Override any of these through the environment, e.g. KAGENT_VERSION=1.0.2 ./install.sh
 # Checked against upstream docs on 2026-12-05.
-INSTALLER_REV="2026-12-10.5"   # bumped on every change; printed at start and by 'agentpocctl version'
+INSTALLER_REV="2026-12-10.6"   # bumped on every change; printed at start and by 'agentpocctl version'
 : "${KAGENT_VERSION:=1.0.1}"                 # kagent CLI + charts (kagent.dev/docs/kagent/latest/setup/installation)
 : "${NODE_IMAGE:=docker.io/kindest/node:v1.37.0}" # `container cluster` defaults to v1.35.x; kagent 1.0 / Substrate 1.0 need 1.37+
 : "${MIN_CONTAINER_VERSION:=1.7.1}"          # apple/container with the `container cluster` command (renamed from `k8s`)
@@ -918,8 +918,11 @@ create_cluster() {
         set -- "${args[@]}"
         ok "node image ${preload_img} (${NODE_IMAGE} + control-plane and CNI images)"
       else
-        warn "could not build a node image with the images preloaded; using ${NODE_IMAGE} (kubeadm init may hang without internet)"
+        warn "could not build a node image with the images preloaded; using ${NODE_IMAGE} and fixing the node as it boots"
       fi
+      # Either way, alias kubeadm's pause tag on the node as soon as it boots (cheap, idempotent).
+      local want_pause; want_pause=$($DRY_RUN || control_plane_images | grep '^registry.k8s.io/pause:' | sort -V | tail -1)
+      if [ -n "$want_pause" ] && ! $DRY_RUN; then ( trap - ERR; set +e; node_early_fixup "$want_pause" ) & fi
     fi
     if $DRY_RUN; then run container cluster create "$@"
     else
@@ -1888,6 +1891,8 @@ build_preload_node_image() { # build_preload_node_image <cni-manifest-or-empty>
       || { warn "container image save ${img} failed" >&2; return 1; }
     echo "ctr -n k8s.io images import --base-name '${repo}' /kind/preload/${n}.tar >/dev/null 2>&1 || ctr -n k8s.io images import /kind/preload/${n}.tar >/dev/null 2>&1 || echo 'preload failed: ${img}' >&2" >> "$dir/preload.sh"
   done
+  local want_pause; want_pause=$(printf '%s\n' $imgs | grep '^registry.k8s.io/pause:' | sort -V | tail -1)
+  [ -z "$want_pause" ] || node_pause_alias_script "$want_pause" >> "$dir/preload.sh"
   cat > "$dir/50-kagent-local-preload.conf" <<'EOF'
 [Service]
 ExecStartPost=/bin/sh /kind/preload/preload.sh
@@ -1902,6 +1907,26 @@ EOF
     warn "container build failed; see $STATE_DIR/node-image-build.log" >&2; return 1
   fi
   echo "$tag"
+}
+
+# Shell for the node: if kubeadm's pause tag is missing, tag the newest pause the node has
+# (kindest/node:v1.37.0 ships pause 3.10.1, its kubeadm asks for 3.10.2; pause is the same
+# tiny binary across these patch tags).
+node_pause_alias_script() { # node_pause_alias_script registry.k8s.io/pause:X
+  cat <<EOF
+for i in \$(seq 1 120); do ctr -n k8s.io images ls -q >/dev/null 2>&1 && break; sleep 0.5; done
+if ! ctr -n k8s.io images ls -q | grep -qxF '$1'; then
+  have=\$(ctr -n k8s.io images ls -q | grep '^registry.k8s.io/pause:[0-9]' | sort -V | tail -1)
+  [ -n "\$have" ] && ctr -n k8s.io images tag "\$have" '$1' >/dev/null 2>&1 && echo "tagged \$have as $1"
+fi
+EOF
+}
+# Fallback when the node image couldn't be rebuilt: as soon as the node accepts
+# `container exec` (it boots before kubeadm runs), add the pause alias there.
+node_early_fixup() { # node_early_fixup <wanted pause image>  (run in the background)
+  local i
+  for i in $(seq 1 600); do container exec "$CLUSTER_NAME" true >/dev/null 2>&1 && break; sleep 0.5; done
+  container exec "$CLUSTER_NAME" sh -c "$(node_pause_alias_script "$1")" 2>/dev/null | sed 's/^/  ✓ node: /'
 }
 
 PREFETCH_PID=""
