@@ -35,7 +35,40 @@ tests:
   - {series: 'container_cpu_usage_seconds_total{namespace="kagent",pod="w1",container="POD"}', values: '0+600x10'}
   - {series: 'container_memory_working_set_bytes{namespace="agent-savings",pod="p1",container="agent"}', values: '52428800x10'}
   - {series: 'container_memory_working_set_bytes{namespace="agent-savings",pod="p2",container="agent"}', values: '52428800x10'}
+  # OpenCost exporter: allocation = max(request, usage) per container, node prices per core / GiB
+  - {series: 'container_cpu_allocation{namespace="agent-savings",pod="p1",container="agent",node="n1"}', values: '0.1x10'}
+  - {series: 'container_cpu_allocation{namespace="agent-savings",pod="p2",container="agent",node="n1"}', values: '0.1x10'}
+  - {series: 'container_cpu_allocation{namespace="kagent",pod="w1",container="worker",node="n1"}', values: '0.5x10'}
+  - {series: 'container_memory_allocation_bytes{namespace="agent-savings",pod="p1",container="agent",node="n1"}', values: '268435456x10'}
+  - {series: 'container_memory_allocation_bytes{namespace="agent-savings",pod="p2",container="agent",node="n1"}', values: '268435456x10'}
+  - {series: 'container_memory_allocation_bytes{namespace="kagent",pod="w1",container="worker",node="n1"}', values: '1073741824x10'}
+  - {series: 'node_cpu_hourly_cost{node="n1",instance_type="custom"}', values: '0.0445x10'}
+  - {series: 'node_ram_hourly_cost{node="n1",instance_type="custom"}', values: '0.0049225x10'}
+  - {series: 'agent_savings_node_shape{resource="cpu_cores"}', values: '4x10'}
+  - {series: 'agent_savings_node_shape{resource="memory_bytes"}', values: '17179869184x10'}
+  - {series: 'agent_savings_node_shape{resource="pods"}', values: '110x10'}
+  - {series: 'agent_savings_node_shape{resource="system_pods"}', values: '10x10'}
+  - {series: 'agent_savings_node_shape{resource="packable_fraction"}', values: '0.85x10'}
   promql_expr_test:
+  # pods: 0.2 CPU / 0.5 GiB / 2 pods -> 1 node; substrate: 1.5 CPU / 3 GiB -> 1 node
+  - eval_time: 5m
+    expr: agent_savings:nodes_needed:by_mode
+    exp_samples:
+    - {labels: 'agent_savings:nodes_needed:by_mode{mode="pods"}', value: 1}
+    - {labels: 'agent_savings:nodes_needed:by_mode{mode="substrate"}', value: 1}
+  - eval_time: 5m
+    expr: agent_savings:nodes_for_cpu:by_mode{mode="substrate"}
+    exp_samples:
+    - {labels: 'agent_savings:nodes_for_cpu:by_mode{mode="substrate"}', value: 0.4411764705882353}
+  - eval_time: 5m
+    expr: agent_savings:opencost_cpu_usd_per_hour:by_mode
+    exp_samples:
+    - {labels: 'agent_savings:opencost_cpu_usd_per_hour:by_mode{mode="pods"}', value: 0.0089}
+    - {labels: 'agent_savings:opencost_cpu_usd_per_hour:by_mode{mode="substrate"}', value: 0.02225}
+  - eval_time: 5m
+    expr: agent_savings:opencost_usd_per_agent_month:by_mode{mode="pods"}
+    exp_samples:
+    - {labels: 'agent_savings:opencost_usd_per_agent_month:by_mode{mode="pods"}', value: 4.14685625}
   - eval_time: 5m
     expr: agent_savings:pods_running:by_mode
     exp_samples:

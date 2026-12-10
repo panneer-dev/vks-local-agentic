@@ -16,6 +16,9 @@ mapping as an info metric, plus counts the cluster can't otherwise give Promethe
   agent_savings_substrate_actors{state}      ate.dev Actors by .status.phase/.status.state
   agent_savings_workerpool_replicas{namespace,workerpool}   WorkerPool .spec.replicas
   agent_savings_price_usd{resource}          prices used by the cost recording rules
+  agent_savings_node_shape{resource}         node shape the "nodes needed" rules pack onto
+  agent_savings_first_response_ms{mode,stat} time to first response from the last benchmark
+                                             run's wake/warm sweep (ConfigMap agent-savings-latency)
   agent_savings_exporter_up                  1 when the last scan worked
 
 Only standard library; talks to the API server with the pod's service-account token.
@@ -40,6 +43,12 @@ SUBSTRATE_NS = os.environ.get("SUBSTRATE_NS", "ate-system")
 KAGENT_NS = os.environ.get("KAGENT_NS", "kagent")
 WORKER_SELECTOR = os.environ.get("WORKER_POD_SELECTOR", "")  # optional label selector override
 INTERVAL = int(os.environ.get("SCAN_INTERVAL", "15"))
+OWN_NS = os.environ.get("POD_NAMESPACE", "agent-savings")
+NODE = {"cpu_cores": os.environ.get("NODE_CPU", "4"),
+        "memory_bytes": str(float(os.environ.get("NODE_MEMORY_GIB", "16")) * 1073741824),
+        "pods": os.environ.get("NODE_PODS", "110"),
+        "system_pods": os.environ.get("NODE_SYSTEM_PODS", "10"),
+        "packable_fraction": os.environ.get("NODE_PACKABLE", "0.85")}
 PRICES = {"cpu_core_hour": os.environ.get("PRICE_CPU_CORE_HOUR", "0.0445"),
           "memory_gib_hour": os.environ.get("PRICE_MEMORY_GIB_HOUR", "0.0049225"),
           "storage_gb_month": os.environ.get("PRICE_STORAGE_GB_MONTH", "0.023")}
@@ -150,6 +159,17 @@ def scan():
     for s, n in sorted(states.items()):
         lines.append('agent_savings_substrate_actors{state="%s"} %d' % (esc(s), n))
 
+    for r, v in NODE.items():
+        lines.append('agent_savings_node_shape{resource="%s"} %s' % (r, float(v)))
+    try:
+        cm = get("/api/v1/namespaces/%s/configmaps/agent-savings-latency" % OWN_NS)
+        fr = json.loads((cm.get("data") or {}).get("first_response.json") or "{}")
+    except Exception:  # noqa: BLE001 - no run yet
+        fr = {}
+    for mode, d in sorted(fr.items()):
+        for stat in ("wake_p50", "wake_p95", "wake_max", "warm_p50", "warm_p95", "overhead_p50"):
+            if d.get(stat) is not None:
+                lines.append('agent_savings_first_response_ms{mode="%s",stat="%s"} %s' % (esc(mode), stat, float(d[stat])))
     for r, v in PRICES.items():
         lines.append('agent_savings_price_usd{resource="%s"} %s' % (r, float(v)))
     return lines

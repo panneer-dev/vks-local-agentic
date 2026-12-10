@@ -40,7 +40,7 @@
       },
       "options": {
         "mode": "markdown",
-        "content": "**Same agents, two ways to run them.** *Pods*: one always-on Deployment per agent. *Agent Substrate*: kagent Agents as Actors on a shared WorkerPool; idle actors are checkpointed and give their worker back. **Measured** here: pods, requests and usage (kube-state-metrics, cAdvisor). **Priced** with your $/vCPU-hour and $/GiB-hour (savings-exporter settings): cost = requests x price. kagent's own control plane is shown but not counted. Projections to other fleet sizes are in `cost_model.py`, not here."
+        "content": "**Same agents, two ways to run them.** *Pods*: one always-on Deployment per agent. *Agent Substrate*: kagent Agents as Actors on a shared WorkerPool; idle actors are checkpointed and give their worker back. **Measured** here: pods, requests and usage (kube-state-metrics, cAdvisor). **Priced** with your $/vCPU-hour and $/GiB-hour (savings-exporter settings): cost = requests x price. The OpenCost row prices the same pods with OpenCost (max of request and usage, same prices). kagent's own control plane is shown but not counted. Projections to other fleet sizes are in `cost_model.py`, not here."
       }
     },
     {
@@ -362,7 +362,7 @@
     {
       "id": 9,
       "type": "row",
-      "title": "Cost over time",
+      "title": "Time to first response and nodes needed",
       "collapsed": false,
       "gridPos": {
         "x": 0,
@@ -374,6 +374,300 @@
     },
     {
       "id": 10,
+      "type": "bargauge",
+      "title": "Time to first response: idle agent woken vs warm (last run)",
+      "description": "From 'deploy.sh run': after the cool-down every agent gets one request (wake), then one more right away (warm). Both include the model's answer; the difference is what waking costs. On Substrate a wake restores a suspended actor; a Deployment's pod was always up.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 9,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "max by (mode, stat) (agent_savings_first_response_ms{stat=~\"wake_p50|wake_p95|warm_p50|overhead_p50\"})",
+          "legendFormat": "{{mode}} {{stat}}",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "min": 0,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "#9c9c9c"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "^pods .*"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#e76624"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "^substrate .*"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#338ced"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "orientation": "horizontal",
+        "displayMode": "basic",
+        "showUnfilled": true,
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": ""
+        },
+        "valueMode": "text"
+      }
+    },
+    {
+      "id": 11,
+      "type": "stat",
+      "title": "Nodes needed, Pods",
+      "description": "This mode's requests packed onto the node shape set by NODE_* (ASSUMED shape; default 4 vCPU / 16 GiB, 85% packable, 100 pod slots).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 9,
+        "w": 6,
+        "h": 4
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "max(agent_savings:nodes_needed:by_mode{mode=\"pods\"})",
+          "legendFormat": "",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "#e76624"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": ""
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value"
+      }
+    },
+    {
+      "id": 12,
+      "type": "stat",
+      "title": "Nodes needed, Substrate",
+      "description": "Workers + control plane packed onto the same node shape.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 18,
+        "y": 9,
+        "w": 6,
+        "h": 4
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "max(agent_savings:nodes_needed:by_mode{mode=\"substrate\"})",
+          "legendFormat": "",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "#338ced"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": ""
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value"
+      }
+    },
+    {
+      "id": 13,
+      "type": "timeseries",
+      "title": "Nodes needed by mode",
+      "description": "ceil(max(CPU, memory, pod slots)) for each mode on its own.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 13,
+        "w": 12,
+        "h": 4
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "label_replace(label_replace(label_replace(agent_savings:nodes_needed:by_mode{mode=~\"pods|substrate\"}, \"label\", \"Pods (Deployment per agent)\", \"mode\", \"pods\"), \"label\", \"Agent Substrate\", \"mode\", \"substrate\"), \"label\", \"kagent control plane (not counted)\", \"mode\", \"substrate-shared\")",
+          "legendFormat": "{{label}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0,
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "none"
+            }
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Pods (Deployment per agent)"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#e76624"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Agent Substrate"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#338ced"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "kagent control plane (not counted)"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#9c9c9c"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 14,
+      "type": "row",
+      "title": "Cost over time",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 17,
+        "w": 24,
+        "h": 1
+      },
+      "panels": []
+    },
+    {
+      "id": 15,
       "type": "timeseries",
       "title": "Monthly run-rate by mode (requests x price)",
       "description": "What each mode would cost per month at this moment's reservation.",
@@ -383,7 +677,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 9,
+        "y": 18,
         "w": 12,
         "h": 8
       },
@@ -471,7 +765,7 @@
       }
     },
     {
-      "id": 11,
+      "id": 16,
       "type": "timeseries",
       "title": "Monthly cost per agent by mode",
       "description": "Monthly run-rate divided by the number of agents in that mode.",
@@ -481,7 +775,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 9,
+        "y": 18,
         "w": 12,
         "h": 8
       },
@@ -569,7 +863,7 @@
       }
     },
     {
-      "id": 12,
+      "id": 17,
       "type": "timeseries",
       "title": "Idle cost: reserved but unused, per month",
       "description": "(requests - measured usage) x price. With one pod per agent this is most of the bill while agents wait for work.",
@@ -579,7 +873,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 17,
+        "y": 26,
         "w": 12,
         "h": 8
       },
@@ -667,7 +961,7 @@
       }
     },
     {
-      "id": 13,
+      "id": 18,
       "type": "timeseries",
       "title": "Running pods by mode",
       "description": "kube-state-metrics, phase Running.",
@@ -677,7 +971,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 17,
+        "y": 26,
         "w": 12,
         "h": 8
       },
@@ -765,20 +1059,531 @@
       }
     },
     {
-      "id": 14,
+      "id": 19,
       "type": "row",
-      "title": "Resources (measured)",
+      "title": "OpenCost: $ from CPU and memory",
       "collapsed": false,
       "gridPos": {
         "x": 0,
-        "y": 25,
+        "y": 34,
         "w": 24,
         "h": 1
       },
       "panels": []
     },
     {
-      "id": 15,
+      "id": 20,
+      "type": "stat",
+      "title": "OpenCost monthly, Pods",
+      "description": "OpenCost: each container's max(request, usage) CPU and memory x node $/vCPU-h and $/GiB-h, x 730 h.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 35,
+        "w": 6,
+        "h": 4
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(agent_savings:opencost_usd_per_month:by_mode{mode=\"pods\"})",
+          "legendFormat": "",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyUSD",
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "#e76624"
+          },
+          "decimals": 2
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": ""
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value"
+      }
+    },
+    {
+      "id": 21,
+      "type": "stat",
+      "title": "OpenCost monthly, Substrate",
+      "description": "Same, for Substrate workers + control plane.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 6,
+        "y": 35,
+        "w": 6,
+        "h": 4
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(agent_savings:opencost_usd_per_month:by_mode{mode=\"substrate\"})",
+          "legendFormat": "",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyUSD",
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "#338ced"
+          },
+          "decimals": 2
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": ""
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value"
+      }
+    },
+    {
+      "id": 22,
+      "type": "stat",
+      "title": "OpenCost per agent-month, Pods",
+      "description": "OpenCost monthly / agents.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 35,
+        "w": 6,
+        "h": 4
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(agent_savings:opencost_usd_per_agent_month:by_mode{mode=\"pods\"})",
+          "legendFormat": "",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyUSD",
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "#e76624"
+          },
+          "decimals": 2
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": ""
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value"
+      }
+    },
+    {
+      "id": 23,
+      "type": "stat",
+      "title": "OpenCost per agent-month, Substrate",
+      "description": "OpenCost monthly / agents.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 18,
+        "y": 35,
+        "w": 6,
+        "h": 4
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(agent_savings:opencost_usd_per_agent_month:by_mode{mode=\"substrate\"})",
+          "legendFormat": "",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyUSD",
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "#338ced"
+          },
+          "decimals": 2
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": ""
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value"
+      }
+    },
+    {
+      "id": 24,
+      "type": "timeseries",
+      "title": "OpenCost CPU cost per month by mode",
+      "description": "container_cpu_allocation x node_cpu_hourly_cost x 730.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 39,
+        "w": 8,
+        "h": 8
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "label_replace(label_replace(label_replace((agent_savings:opencost_cpu_usd_per_hour:by_mode{mode=~\"pods|substrate\"} * 730), \"label\", \"Pods (Deployment per agent)\", \"mode\", \"pods\"), \"label\", \"Agent Substrate\", \"mode\", \"substrate\"), \"label\", \"kagent control plane (not counted)\", \"mode\", \"substrate-shared\")",
+          "legendFormat": "{{label}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyUSD",
+          "min": 0,
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "none"
+            }
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Pods (Deployment per agent)"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#e76624"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Agent Substrate"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#338ced"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "kagent control plane (not counted)"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#9c9c9c"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 25,
+      "type": "timeseries",
+      "title": "OpenCost memory cost per month by mode",
+      "description": "container_memory_allocation_bytes (GiB) x node_ram_hourly_cost x 730.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 8,
+        "y": 39,
+        "w": 8,
+        "h": 8
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "label_replace(label_replace(label_replace((agent_savings:opencost_memory_usd_per_hour:by_mode{mode=~\"pods|substrate\"} * 730), \"label\", \"Pods (Deployment per agent)\", \"mode\", \"pods\"), \"label\", \"Agent Substrate\", \"mode\", \"substrate\"), \"label\", \"kagent control plane (not counted)\", \"mode\", \"substrate-shared\")",
+          "legendFormat": "{{label}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyUSD",
+          "min": 0,
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "none"
+            }
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Pods (Deployment per agent)"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#e76624"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Agent Substrate"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#338ced"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "kagent control plane (not counted)"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#9c9c9c"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 26,
+      "type": "timeseries",
+      "title": "OpenCost monthly cost per agent by mode",
+      "description": "OpenCost monthly / agents in that mode.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 16,
+        "y": 39,
+        "w": 8,
+        "h": 8
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "label_replace(label_replace(label_replace(agent_savings:opencost_usd_per_agent_month:by_mode{mode=~\"pods|substrate\"}, \"label\", \"Pods (Deployment per agent)\", \"mode\", \"pods\"), \"label\", \"Agent Substrate\", \"mode\", \"substrate\"), \"label\", \"kagent control plane (not counted)\", \"mode\", \"substrate-shared\")",
+          "legendFormat": "{{label}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyUSD",
+          "min": 0,
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "none"
+            }
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Pods (Deployment per agent)"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#e76624"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Agent Substrate"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#338ced"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "kagent control plane (not counted)"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#9c9c9c"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 27,
+      "type": "row",
+      "title": "Resources (measured)",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 47,
+        "w": 24,
+        "h": 1
+      },
+      "panels": []
+    },
+    {
+      "id": 28,
       "type": "timeseries",
       "title": "CPU requested by mode",
       "description": "Sum of container CPU requests of running pods.",
@@ -788,7 +1593,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 26,
+        "y": 48,
         "w": 12,
         "h": 8
       },
@@ -876,7 +1681,7 @@
       }
     },
     {
-      "id": 16,
+      "id": 29,
       "type": "timeseries",
       "title": "CPU used by mode",
       "description": "rate(container_cpu_usage_seconds_total[2m]) from cAdvisor.",
@@ -886,7 +1691,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 26,
+        "y": 48,
         "w": 12,
         "h": 8
       },
@@ -974,7 +1779,7 @@
       }
     },
     {
-      "id": 17,
+      "id": 30,
       "type": "timeseries",
       "title": "Memory requested by mode",
       "description": "Sum of container memory requests of running pods.",
@@ -984,7 +1789,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 34,
+        "y": 56,
         "w": 12,
         "h": 8
       },
@@ -1072,7 +1877,7 @@
       }
     },
     {
-      "id": 18,
+      "id": 31,
       "type": "timeseries",
       "title": "Memory used by mode (working set)",
       "description": "container_memory_working_set_bytes from cAdvisor.",
@@ -1082,7 +1887,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 34,
+        "y": 56,
         "w": 12,
         "h": 8
       },
@@ -1170,20 +1975,20 @@
       }
     },
     {
-      "id": 19,
+      "id": 32,
       "type": "row",
       "title": "Agent Substrate internals",
       "collapsed": false,
       "gridPos": {
         "x": 0,
-        "y": 42,
+        "y": 64,
         "w": 24,
         "h": 1
       },
       "panels": []
     },
     {
-      "id": 20,
+      "id": 33,
       "type": "timeseries",
       "title": "Actors by state",
       "description": "ate.dev Actors grouped by status.phase/state as Substrate reports it. Watch actors move to a suspended/idle state after a burst while workers stay flat.",
@@ -1193,7 +1998,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 43,
+        "y": 65,
         "w": 12,
         "h": 8
       },
@@ -1281,7 +2086,7 @@
       }
     },
     {
-      "id": 21,
+      "id": 34,
       "type": "timeseries",
       "title": "Substrate pods by role",
       "description": "Workers (run actors) vs control plane (ate-system).",
@@ -1291,7 +2096,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 43,
+        "y": 65,
         "w": 12,
         "h": 8
       },
@@ -1388,20 +2193,20 @@
       }
     },
     {
-      "id": 22,
+      "id": 35,
       "type": "row",
       "title": "Model traffic (Agent Gateway)",
       "collapsed": false,
       "gridPos": {
         "x": 0,
-        "y": 51,
+        "y": 73,
         "w": 24,
         "h": 1
       },
       "panels": []
     },
     {
-      "id": 23,
+      "id": 36,
       "type": "timeseries",
       "title": "Baseline agent requests/s",
       "description": "From the baseline agents' own /metrics. Substrate agents' traffic is in Agent Gateway's metrics and the benchmark's latency report.",
@@ -1411,7 +2216,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 52,
+        "y": 74,
         "w": 24,
         "h": 8
       },

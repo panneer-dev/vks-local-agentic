@@ -77,7 +77,8 @@ P.append({"id": nid(), "type": "text", "title": "", "gridPos": {"x": 0, "y": y, 
           "*Agent Substrate*: kagent Agents as Actors on a shared WorkerPool; idle actors are "
           "checkpointed and give their worker back. **Measured** here: pods, requests and usage "
           "(kube-state-metrics, cAdvisor). **Priced** with your $/vCPU-hour and $/GiB-hour "
-          "(savings-exporter settings): cost = requests x price. kagent's own control plane is "
+          "(savings-exporter settings): cost = requests x price. The OpenCost row prices the same pods "
+          "with OpenCost (max of request and usage, same prices). kagent's own control plane is "
           "shown but not counted. Projections to other fleet sizes are in `cost_model.py`, not here."}})
 y += 3
 P.append(row("Now", y)); y += 1
@@ -103,6 +104,33 @@ P += [
          color=COLORS["substrate"]),
 ]
 y += 4
+P.append(row("Time to first response and nodes needed", y)); y += 1
+P += [
+    {"id": nid(), "type": "bargauge", "title": "Time to first response: idle agent woken vs warm (last run)",
+     "description": "From 'deploy.sh run': after the cool-down every agent gets one request (wake), then one more "
+                    "right away (warm). Both include the model's answer; the difference is what waking costs. "
+                    "On Substrate a wake restores a suspended actor; a Deployment's pod was always up.",
+     "datasource": DS, "gridPos": {"x": 0, "y": y, "w": 12, "h": 8},
+     "targets": [target('max by (mode, stat) (agent_savings_first_response_ms{stat=~"wake_p50|wake_p95|warm_p50|overhead_p50"})',
+                        "{{mode}} {{stat}}", instant=True)],
+     "fieldConfig": {"defaults": {"unit": "ms", "min": 0, "color": {"mode": "fixed", "fixedColor": "#9c9c9c"}},
+                     "overrides": [{"matcher": {"id": "byRegexp", "options": "^pods .*"},
+                                    "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": COLORS["pods"]}}]},
+                                   {"matcher": {"id": "byRegexp", "options": "^substrate .*"},
+                                    "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": COLORS["substrate"]}}]}]},
+     "options": {"orientation": "horizontal", "displayMode": "basic", "showUnfilled": True,
+                 "reduceOptions": {"calcs": ["lastNotNull"], "fields": ""}, "valueMode": "text"}},
+    stat("Nodes needed, Pods", "This mode's requests packed onto the node shape set by NODE_* (ASSUMED shape; "
+         "default 4 vCPU / 16 GiB, 85% packable, 100 pod slots).",
+         [target('max(agent_savings:nodes_needed:by_mode{mode="pods"})', "", instant=True)], "none", 12, y, w=6,
+         color=COLORS["pods"]),
+    stat("Nodes needed, Substrate", "Workers + control plane packed onto the same node shape.",
+         [target('max(agent_savings:nodes_needed:by_mode{mode="substrate"})', "", instant=True)], "none", 18, y, w=6,
+         color=COLORS["substrate"]),
+    ts("Nodes needed by mode", "ceil(max(CPU, memory, pod slots)) for each mode on its own.",
+       [target(mode_expr("nodes_needed"), "{{label}}")], "none", 12, y + 4, w=12, h=4),
+]
+y += 8
 P.append(row("Cost over time", y)); y += 1
 P += [
     ts("Monthly run-rate by mode (requests x price)", "What each mode would cost per month at this moment's reservation.",
@@ -117,6 +145,35 @@ P += [
        [target(mode_expr("idle_cost_usd_per_month"), "{{label}}")], "currencyUSD", 0, y),
     ts("Running pods by mode", "kube-state-metrics, phase Running.",
        [target(mode_expr("pods_running", "pods|substrate|substrate-shared"), "{{label}}")], "none", 12, y),
+]
+y += 8
+P.append(row("OpenCost: $ from CPU and memory", y)); y += 1
+P += [
+    stat("OpenCost monthly, Pods", "OpenCost: each container's max(request, usage) CPU and memory x node $/vCPU-h and $/GiB-h, x 730 h.",
+         [target('sum(agent_savings:opencost_usd_per_month:by_mode{mode="pods"})', "", instant=True)],
+         "currencyUSD", 0, y, w=6, decimals=2, color=COLORS["pods"]),
+    stat("OpenCost monthly, Substrate", "Same, for Substrate workers + control plane.",
+         [target('sum(agent_savings:opencost_usd_per_month:by_mode{mode="substrate"})', "", instant=True)],
+         "currencyUSD", 6, y, w=6, decimals=2, color=COLORS["substrate"]),
+    stat("OpenCost per agent-month, Pods", "OpenCost monthly / agents.",
+         [target('sum(agent_savings:opencost_usd_per_agent_month:by_mode{mode="pods"})', "", instant=True)],
+         "currencyUSD", 12, y, w=6, decimals=2, color=COLORS["pods"]),
+    stat("OpenCost per agent-month, Substrate", "OpenCost monthly / agents.",
+         [target('sum(agent_savings:opencost_usd_per_agent_month:by_mode{mode="substrate"})', "", instant=True)],
+         "currencyUSD", 18, y, w=6, decimals=2, color=COLORS["substrate"]),
+]
+y += 4
+P += [
+    ts("OpenCost CPU cost per month by mode", "container_cpu_allocation x node_cpu_hourly_cost x 730.",
+       [target(mode_expr("opencost_cpu_usd_per_hour").replace('agent_savings:opencost_cpu_usd_per_hour:by_mode{mode=~"pods|substrate"}',
+               '(agent_savings:opencost_cpu_usd_per_hour:by_mode{mode=~"pods|substrate"} * 730)'), "{{label}}")],
+       "currencyUSD", 0, y, w=8),
+    ts("OpenCost memory cost per month by mode", "container_memory_allocation_bytes (GiB) x node_ram_hourly_cost x 730.",
+       [target(mode_expr("opencost_memory_usd_per_hour").replace('agent_savings:opencost_memory_usd_per_hour:by_mode{mode=~"pods|substrate"}',
+               '(agent_savings:opencost_memory_usd_per_hour:by_mode{mode=~"pods|substrate"} * 730)'), "{{label}}")],
+       "currencyUSD", 8, y, w=8),
+    ts("OpenCost monthly cost per agent by mode", "OpenCost monthly / agents in that mode.",
+       [target(mode_expr("opencost_usd_per_agent_month"), "{{label}}")], "currencyUSD", 16, y, w=8),
 ]
 y += 8
 P.append(row("Resources (measured)", y)); y += 1

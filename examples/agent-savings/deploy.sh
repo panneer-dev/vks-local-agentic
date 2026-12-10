@@ -8,6 +8,7 @@
 #   ./deploy.sh load pods|substrate [MINUTES]   one load phase against one mode (log in results/)
 #   ./deploy.sh report [RUN_DIR]  rebuild report.md for a run (default: latest)
 #   ./deploy.sh model [ARGS]      cost model only, no cluster (cost_model.py ARGS)
+#   ./deploy.sh assess [ARGS]     YOUR agent pods today vs on Substrate (assess.py; -n NS / -l SELECTOR)
 #   ./deploy.sh dashboard         port-forward Grafana and print the login
 #   ./deploy.sh opencost          optional: OpenCost on the same Prometheus, same prices
 #   ./deploy.sh status            agents, pods, actors, workers per mode
@@ -16,12 +17,15 @@
 #   ./deploy.sh down [--all]      remove the agents and exporter (--all: monitoring and OpenCost too)
 #   ./deploy.sh help              this text
 #
+# Scale: AGENT_SAVINGS_PRESET=fleet50 (or fleet100, small) for 50 / 100 agents per mode;
+# 'up' checks that the baseline pods fit the cluster first.
+#
 # Settings: AGENT_SAVINGS_<KEY>=value in the environment or the shared agentpocctl config
 # file ($AGENTPOC_CONFIG); environment wins. Keys and defaults: ./deploy.sh config.
 # Works with the bash 3.2 that ships with macOS.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
-usage() { sed -n '2,22p' "$HERE/deploy.sh" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,26p' "$HERE/deploy.sh" | sed 's/^# \{0,1\}//'; }
 
 # ------------------------------------------------------------------ settings ----
 AGENTS=10                      # agents per mode
@@ -46,22 +50,34 @@ PRICE_PRESET="gke-autopilot"   # cost_model.py preset: gke-autopilot | custom
 PRICE_CPU=""                   # $/vCPU-hour   (empty = preset)
 PRICE_MEM=""                   # $/GiB-hour    (empty = preset)
 PRICE_STORAGE=""               # $/GB-month    (empty = preset)
-FLEET="10,100,1000,10000"      # report: fleet sizes to project to
+FLEET="10,50,100,1000,10000"   # report: fleet sizes to project to
 DUTY="0.01,0.05,0.2"           # report: fraction of agents active at the same moment
+WAKE_PROBE="on"                # run: after the cool-down, wake every agent once then call it warm (time to first response)
+NODE_CPU=4                     # node shape for "nodes needed" (ASSUMED): vCPU
+NODE_MEMORY_GIB=16             #   memory GiB
+NODE_PODS=110                  #   max pods per node
+NODE_PACKABLE=0.85             #   share of a node that pods can request
+ASSESS_NAMESPACES=""           # assess: namespaces of your agent pods (comma-separated)
+ASSESS_SELECTOR=""             # assess: label selector of your agent pods
+ASSESS_WINDOW="7d"             # assess: Prometheus history window for usage and peak busy pods
 MONITORING_NS="monitoring"
 PROMETHEUS="install"           # install | in-cluster URL of your own Prometheus (load monitoring/recording-rules.yaml there)
 PROMETHEUS_LOCAL_URL=""        # how this Mac reaches that Prometheus (empty = port-forward svc/prometheus-server)
 GRAFANA="install"              # install | none (import monitoring/dashboard.json yourself)
+OPENCOST="install"             # install | none: OpenCost prices CPU and memory per pod (same prices) for the dashboard and report
+OPENCOST_NS="opencost"
+OPENCOST_LOCAL_URL=""          # how this Mac reaches OpenCost's API (empty = port-forward svc/opencost 9003)
+PRESET=""                      # small | fleet50 | fleet100 (presets/NAME.env); your own keys still win
 PROMETHEUS_CHART_VERSION=""    # prometheus-community/prometheus; empty = latest
 GRAFANA_CHART_VERSION=""       # grafana/grafana; empty = latest
 OPENCOST_CHART_VERSION=""      # opencost/opencost; empty = latest
 PROMETHEUS_VALUES=""           # extra values file, applied last
 GRAFANA_VALUES=""
 RESULTS_DIR="$HERE/results"
-SETTINGS="AGENTS NS IMAGE POD_CPU POD_MEMORY POD_MEMORY_LIMIT BALLAST_MB HARNESS SUBSTRATE_NS WORKER_POD_SELECTOR
+SETTINGS="PRESET AGENTS NS IMAGE POD_CPU POD_MEMORY POD_MEMORY_LIMIT BALLAST_MB HARNESS SUBSTRATE_NS WORKER_POD_SELECTOR
 PROMPT LOAD_PROMPT IDLE_MINUTES LOAD_MINUTES COOLDOWN_MINUTES INTERVAL ACTIVE SEED PRICE_PRESET PRICE_CPU PRICE_MEM
-PRICE_STORAGE FLEET DUTY MONITORING_NS PROMETHEUS PROMETHEUS_LOCAL_URL GRAFANA PROMETHEUS_CHART_VERSION
-GRAFANA_CHART_VERSION OPENCOST_CHART_VERSION PROMETHEUS_VALUES GRAFANA_VALUES RESULTS_DIR"
+PRICE_STORAGE FLEET DUTY WAKE_PROBE NODE_CPU NODE_MEMORY_GIB NODE_PODS NODE_PACKABLE ASSESS_NAMESPACES ASSESS_SELECTOR ASSESS_WINDOW MONITORING_NS PROMETHEUS PROMETHEUS_LOCAL_URL GRAFANA PROMETHEUS_CHART_VERSION
+GRAFANA_CHART_VERSION OPENCOST OPENCOST_NS OPENCOST_LOCAL_URL OPENCOST_CHART_VERSION PROMETHEUS_VALUES GRAFANA_VALUES RESULTS_DIR"
 
 load_settings() {
   local f="${AGENTPOC_CONFIG:-}" key v var
@@ -78,6 +94,14 @@ load_settings() {
   for var in $(compgen -v AGENT_SAVINGS_); do printf -v "${var#AGENT_SAVINGS_}" '%s' "${!var}"; done
 }
 load_settings
+# Preset: sets defaults, then the environment/config file are read again so they win.
+if [ -n "$PRESET" ]; then
+  case "$PRESET" in */*|*..*) printf 'bad PRESET %s\n' "$PRESET" >&2; exit 1;; esac
+  [ -f "$HERE/presets/${PRESET}.env" ] || { printf 'no preset %s (presets: %s)\n' "$PRESET" "$(ls "$HERE/presets" | sed 's/\.env$//' | tr '\n' ' ')" >&2; exit 1; }
+  # shellcheck disable=SC1090
+  . "$HERE/presets/${PRESET}.env"
+  load_settings
+fi
 
 KAGENT_NS="${KAGENT_NS:-kagent}"
 AGW_NS="${AGW_NS:-agentgateway-system}"
@@ -103,6 +127,8 @@ validate() {
   case "$ACTIVE$INTERVAL$IDLE_MINUTES$LOAD_MINUTES$COOLDOWN_MINUTES$SEED$BALLAST_MB" in *[!0-9]*) die "ACTIVE, INTERVAL, *_MINUTES, SEED and BALLAST_MB must be whole numbers";; esac
   case "$PROMETHEUS" in install|http://*|https://*) ;; *) die "PROMETHEUS must be 'install' or a URL";; esac
   case "$GRAFANA" in install|none) ;; *) die "GRAFANA must be install or none";; esac
+  case "$OPENCOST" in install|none) ;; *) die "OPENCOST must be install or none";; esac
+  case "$WAKE_PROBE" in on|off) ;; *) die "WAKE_PROBE must be on or off";; esac
 }
 
 # sed replacement-safe value (escapes \ | &)
@@ -156,7 +182,9 @@ EOF
   sed -e "s|__NS__|$(sq "$NS")|g" -e "s|__IMAGE__|$(sq "$IMAGE")|g" -e "s|__KAGENT_NS__|$(sq "$KAGENT_NS")|g" \
       -e "s|__SUBSTRATE_NS__|$(sq "$SUBSTRATE_NS")|g" -e "s|__WORKER_POD_SELECTOR__|$(sq "$WORKER_POD_SELECTOR")|g" \
       -e "s|__PRICE_CPU__|$(sq "$(price cpu)")|g" -e "s|__PRICE_MEM__|$(sq "$(price mem)")|g" \
-      -e "s|__PRICE_STORAGE__|$(sq "$(price storage)")|g" "$HERE/manifests/exporter.yaml"
+      -e "s|__PRICE_STORAGE__|$(sq "$(price storage)")|g" -e "s|__NODE_CPU__|$(sq "$NODE_CPU")|g" \
+      -e "s|__NODE_MEMORY_GIB__|$(sq "$NODE_MEMORY_GIB")|g" -e "s|__NODE_PODS__|$(sq "$NODE_PODS")|g" \
+      -e "s|__NODE_PACKABLE__|$(sq "$NODE_PACKABLE")|g" "$HERE/manifests/exporter.yaml"
 }
 
 render_pods() {
@@ -197,6 +225,32 @@ price() {
   printf '%s' "$v"
 }
 
+# Mi / millicores from Kubernetes quantities (enough for the units used here)
+to_mi() { awk -v q="$1" 'BEGIN{ n=q+0; u=q; sub(/^[0-9.]+/,"",u)
+  f["Ki"]=1/1024; f["Mi"]=1; f["Gi"]=1024; f["Ti"]=1048576; f["k"]=1000/1048576; f["M"]=1e6/1048576; f["G"]=1e9/1048576; f[""]=1/1048576
+  printf "%d", n*(u in f ? f[u] : 0) }'; }
+to_m() { awk -v q="$1" 'BEGIN{ n=q+0; if (q ~ /m$/) printf "%d", n; else printf "%d", n*1000 }'; }
+
+# Will N baseline pods fit next to what already runs? Warn with the numbers, don't block.
+capacity_check() {
+  local alloc_mi=0 alloc_m=0 req_mi=0 req_m=0 pods_max=0 pods_now v need_mi need_m
+  for v in $(k get nodes -o jsonpath='{range .items[*]}{.status.allocatable.memory}{" "}{end}' 2>/dev/null); do alloc_mi=$((alloc_mi + $(to_mi "$v"))); done
+  for v in $(k get nodes -o jsonpath='{range .items[*]}{.status.allocatable.cpu}{" "}{end}' 2>/dev/null); do alloc_m=$((alloc_m + $(to_m "$v"))); done
+  for v in $(k get nodes -o jsonpath='{range .items[*]}{.status.allocatable.pods}{" "}{end}' 2>/dev/null); do pods_max=$((pods_max + v)); done
+  [ "$alloc_mi" -gt 0 ] || return 0
+  for v in $(k get pods -A --field-selector=status.phase=Running -o jsonpath='{range .items[*]}{range .spec.containers[*]}{.resources.requests.memory}{" "}{end}{end}' 2>/dev/null); do req_mi=$((req_mi + $(to_mi "$v"))); done
+  for v in $(k get pods -A --field-selector=status.phase=Running -o jsonpath='{range .items[*]}{range .spec.containers[*]}{.resources.requests.cpu}{" "}{end}{end}' 2>/dev/null); do req_m=$((req_m + $(to_m "$v"))); done
+  pods_now="$(k get pods -A --no-headers 2>/dev/null | wc -l | tr -d ' ')"
+  need_mi=$(( AGENTS * $(to_mi "$POD_MEMORY") )); need_m=$(( AGENTS * $(to_m "$POD_CPU") ))
+  # pods already in this namespace are counted in req_* already; this is a first-time estimate
+  log "capacity: ${AGENTS} baseline pods need ${need_m}m CPU / ${need_mi}Mi; cluster has $((alloc_m - req_m))m / $((alloc_mi - req_mi))Mi unrequested, $((pods_max - pods_now)) pod slots"
+  if [ $((req_mi + need_mi)) -gt "$alloc_mi" ] || [ $((req_m + need_m)) -gt "$alloc_m" ] || [ $((pods_now + AGENTS + 2)) -gt "$pods_max" ]; then
+    warn "the baseline pods will not all fit: some stay Pending (they are not counted as running, so the"
+    warn "comparison would undercount the pods mode). Lower AGENTS / POD_CPU / POD_MEMORY, or add room:"
+    warn "  ./agentpocctl install --create-cluster --workers 1 --worker-memory 8g   (see presets/*.env)"
+  fi
+}
+
 # ------------------------------------------------------------------ actions ----
 cmd_up() {
   validate
@@ -208,7 +262,8 @@ cmd_up() {
     k -n "$KAGENT_NS" get harnesses.api.kagent.dev "$HARNESS" >/dev/null 2>&1 \
       || warn "Harness ${KAGENT_NS}/${HARNESS} not found; the Substrate agents will not become Ready"
   fi
-  log "${AGENTS} agents per mode, model ${model} via ${AGW_URL}"
+  $DRY_RUN || capacity_check
+  log "${AGENTS} agents per mode${PRESET:+ (preset ${PRESET})}, model ${model} via ${AGW_URL}"
   { render_shared "$model"; render_pods "$model"; } | kapply
   # The gateway's placeholder client key, so baseline agents authenticate like kagent's.
   if ! $DRY_RUN; then
@@ -221,10 +276,10 @@ cmd_up() {
   ok "substrate mode: ${AGENTS} Agents in ${KAGENT_NS} on Harness ${HARNESS}"
   $DRY_RUN && return 0
   log "waiting for the baseline pods"
-  k -n "$NS" wait deploy -l agentpoc.dev/savings-mode=pods --for=condition=Available --timeout=5m >/dev/null \
+  k -n "$NS" wait deploy -l agentpoc.dev/savings-mode=pods --for=condition=Available --timeout=10m >/dev/null \
     || warn "some baseline Deployments are not Available (./deploy.sh status)"
   log "waiting for the Substrate Agents to be Ready (actors start on the first request, not now)"
-  k -n "$KAGENT_NS" wait agents.api.kagent.dev -l agentpoc.dev/savings-mode=substrate --for=condition=Ready --timeout=5m >/dev/null \
+  k -n "$KAGENT_NS" wait agents.api.kagent.dev -l agentpoc.dev/savings-mode=substrate --for=condition=Ready --timeout=10m >/dev/null \
     || warn "some Agents are not Ready (./deploy.sh status)"
   k -n "$NS" rollout status deploy/savings-exporter --timeout=2m >/dev/null || warn "savings-exporter not ready"
   ok "ready. Next: ./deploy.sh run   (or ./deploy.sh dashboard to watch)"
@@ -234,6 +289,18 @@ prom_values() { # prometheus chart values = our file + the recording rules
   local out="$1"
   cp "$HERE/monitoring/prometheus-values.yaml" "$out"
   { echo "serverFiles:"; echo "  recording_rules.yml:"; grep -v '^#' "$HERE/monitoring/recording-rules.yaml" | sed 's/^/    /'; } >> "$out"
+  # OpenCost's own metrics (node_*_hourly_cost, container_*_allocation); honor_labels keeps
+  # their namespace/pod labels instead of the OpenCost pod's.
+  cat >> "$out" <<EOF
+extraScrapeConfigs: |
+  - job_name: opencost
+    honor_labels: true
+    scrape_interval: 1m
+    scrape_timeout: 10s
+    metrics_path: /metrics
+    static_configs:
+    - targets: ["opencost.${OPENCOST_NS}.svc.cluster.local:9003"]
+EOF
 }
 
 prom_url() {
@@ -266,10 +333,11 @@ cmd_monitoring() {
   fi
   if [ "$GRAFANA" = install ]; then
     k -n "$MONITORING_NS" create configmap agent-savings-dashboard --from-file=agent-savings.json="$HERE/monitoring/dashboard.json" \
+      --from-file=agent-savings-assess.json="$HERE/monitoring/assess-dashboard.json" \
       --dry-run=client -o yaml | k apply -f - >/dev/null
     h repo add grafana https://grafana.github.io/helm-charts >/dev/null 2>&1 || true
     h repo update grafana >/dev/null
-    log "Grafana in ${MONITORING_NS} with dashboard 'Agent savings: Deployments vs Agent Substrate'"
+    log "Grafana in ${MONITORING_NS} with dashboards 'Agent savings: Deployments vs Agent Substrate' and 'Agent pods today vs on Agent Substrate (assessment)'"
     h upgrade -i grafana grafana/grafana -n "$MONITORING_NS" ${GRAFANA_CHART_VERSION:+--version "$GRAFANA_CHART_VERSION"} \
       -f "$tmp/grafana.yaml" ${GRAFANA_VALUES:+-f "$GRAFANA_VALUES"} --wait --timeout 10m >/dev/null
     # dashboard changes need a restart to be re-read from the ConfigMap
@@ -278,6 +346,7 @@ cmd_monitoring() {
   else
     ok "import monitoring/dashboard.json into your Grafana (it asks for a Prometheus datasource)"
   fi
+  if [ "$OPENCOST" = install ]; then cmd_opencost; else warn "OPENCOST=none: the OpenCost panels and report section stay empty"; fi
 }
 
 cmd_opencost() {
@@ -289,17 +358,22 @@ cmd_opencost() {
   if $DRY_RUN; then log "[dry-run] helm upgrade -i opencost opencost/opencost -n opencost -f:"; cat "$tmp/opencost.yaml"; return 0; fi
   need helm
   [ "$PROMETHEUS" = install ] || warn "OpenCost values point at prometheus-server in ${MONITORING_NS}; edit monitoring/opencost-values.yaml for your own Prometheus"
+  log "OpenCost in ${OPENCOST_NS}: \$$(price cpu)/vCPU-h, \$$(price mem)/GiB-h (custom pricing, same as the dashboard)"
   h repo add opencost https://opencost.github.io/opencost-helm-chart >/dev/null 2>&1 || true
   h repo update opencost >/dev/null
-  h upgrade -i opencost opencost/opencost -n opencost --create-namespace \
+  h upgrade -i opencost opencost/opencost -n "$OPENCOST_NS" --create-namespace \
     ${OPENCOST_CHART_VERSION:+--version "$OPENCOST_CHART_VERSION"} -f "$tmp/opencost.yaml" --wait --timeout 10m >/dev/null
-  ok "OpenCost: kubectl -n opencost port-forward svc/opencost 9090   ->  http://localhost:9090"
-  echo "   Allocation by namespace: ${NS} = Pods mode, ${SUBSTRATE_NS} + ${KAGENT_NS} = Substrate (kagent shared)."
-  echo "   Note: OpenCost splits Substrate worker cost by namespace, not by agent; the dashboard's per-agent view is the one to compare."
+  ok "OpenCost UI: kubectl -n ${OPENCOST_NS} port-forward svc/opencost 9090   ->  http://localhost:9090"
+  echo "   Namespaces: ${NS} = Pods mode; ${SUBSTRATE_NS} + Substrate workers = Substrate; ${KAGENT_NS} = kagent (shared)."
+  echo "   The dashboard's OpenCost row and the run report split OpenCost's \$ by mode per pod."
 }
 
 PF_PID=""; PROM_URL=""
-stop_pf() { if [ -n "$PF_PID" ]; then kill "$PF_PID" 2>/dev/null || true; fi; PF_PID=""; }
+stop_pf() {
+  if [ -n "$PF_PID" ]; then kill "$PF_PID" 2>/dev/null || true; fi
+  if [ -n "${PF2_PID:-}" ]; then kill "$PF2_PID" 2>/dev/null || true; fi
+  PF_PID=""; PF2_PID=""
+}
 local_prom() { # sets PROM_URL to a Prometheus this machine can query (port-forward if needed)
   if [ -n "$PROMETHEUS_LOCAL_URL" ]; then PROM_URL="$PROMETHEUS_LOCAL_URL"; return; fi
   [ "$PROMETHEUS" = install ] || die "set PROMETHEUS_LOCAL_URL to reach ${PROMETHEUS} from here"
@@ -312,14 +386,32 @@ local_prom() { # sets PROM_URL to a Prometheus this machine can query (port-forw
   PROM_URL="http://localhost:19090"
 }
 
-run_load() { # run_load MODE MINUTES OUTFILE
-  local mode="$1" minutes="$2" out="$3" job="agent-savings-load-$1-$(date +%s)" prompt i s f
+PF2_PID=""; OPENCOST_URL=""
+local_opencost() { # sets OPENCOST_URL (empty if OpenCost isn't there)
+  if [ -n "$OPENCOST_LOCAL_URL" ]; then OPENCOST_URL="$OPENCOST_LOCAL_URL"; return; fi
+  [ "$OPENCOST" = install ] || return 0
+  k -n "$OPENCOST_NS" get svc opencost >/dev/null 2>&1 || { warn "OpenCost not found in ${OPENCOST_NS}: report without it"; return 0; }
+  k -n "$OPENCOST_NS" port-forward svc/opencost 19003:9003 >/dev/null 2>&1 &
+  PF2_PID=$!
+  local i; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    curl -fsS -o /dev/null "http://localhost:19003/healthz" 2>/dev/null && break
+    curl -fsS -o /dev/null "http://localhost:19003/allocation?window=1h" 2>/dev/null && break
+    sleep 1
+  done
+  OPENCOST_URL="http://localhost:19003"
+}
+
+run_load() { # run_load MODE MINUTES OUTFILE [sweep]
+  local mode="$1" minutes="$2" out="$3" job="agent-savings-load-$1-$(date +%s)" prompt i s f extra=""
+  [ "${4:-}" = sweep ] && { extra=', "--sweep"'; job="agent-savings-wake-$1-$(date +%s)"; minutes=$(( (AGENTS * 2 + ACTIVE - 1) / ACTIVE * 5 / 60 + 5 )); }
   prompt="$(printf '%s' "$LOAD_PROMPT" | sed 's/[\\"]/\\&/g')"
   sed -e "s|__JOB__|${job}|g" -e "s|__NS__|$(sq "$NS")|g" -e "s|__IMAGE__|$(sq "$IMAGE")|g" -e "s|__MODE__|${mode}|g" \
       -e "s|__DURATION__|$((minutes * 60))|" -e "s|__INTERVAL__|${INTERVAL}|" -e "s|__ACTIVE__|${ACTIVE}|" \
-      -e "s|__SEED__|${SEED}|" -e "s|__LOAD_PROMPT__|$(sq "$prompt")|" "$HERE/manifests/loadgen-job.yaml" | kapply
+      -e "s|__SEED__|${SEED}|" -e "s|__LOAD_PROMPT__|$(sq "$prompt")|" -e "s|__EXTRA_ARGS__|${extra}|" \
+      "$HERE/manifests/loadgen-job.yaml" | kapply
   $DRY_RUN && return 0
-  log "load on ${mode}: ${ACTIVE} of ${AGENTS} agents every ${INTERVAL}s for ${minutes} min (job ${job})"
+  if [ -n "$extra" ]; then log "time to first response on ${mode}: wake each of ${AGENTS} agents, then call it warm, ${ACTIVE} at a time (job ${job})"
+  else log "load on ${mode}: ${ACTIVE} of ${AGENTS} agents every ${INTERVAL}s for ${minutes} min (job ${job})"; fi
   for i in $(seq 1 $(( (minutes * 60 + 600) / 10 ))); do
     s="$(k -n "$NS" get job "$job" -o jsonpath='{.status.succeeded}' 2>/dev/null || true)"
     f="$(k -n "$NS" get job "$job" -o jsonpath='{.status.failed}' 2>/dev/null || true)"
@@ -340,10 +432,11 @@ cmd_load() {
   run_load "$mode" "$minutes" "$dir/loadgen-${mode}-$(date +%Y%m%d-%H%M%S).jsonl"
 }
 
-phase() { # phase NAME MINUTES [load MODE]
+phase() { # phase NAME MINUTES [load|wake MODE]
   local name="$1" minutes="$2" start end
   start="$(date +%s)"
   if [ "${3:-}" = load ]; then run_load "$4" "$minutes" "$RUN/loadgen-$4.jsonl"
+  elif [ "${3:-}" = wake ]; then run_load "$4" 0 "$RUN/wake-$4.jsonl" sweep
   else log "phase ${name}: ${minutes} min without traffic"; sleep $((minutes * 60)); fi
   end="$(date +%s)"
   echo "${name},${start},${end}" >> "$RUN/phases.csv"
@@ -359,19 +452,26 @@ cmd_run() {
   RUN="$RESULTS_DIR/$(date +%Y%m%d-%H%M%S)"; mkdir -p "$RUN"
   echo "phase,start_epoch,end_epoch" > "$RUN/phases.csv"
   cmd_config > "$RUN/settings.txt"
-  local total=$((IDLE_MINUTES + 2 * LOAD_MINUTES + COOLDOWN_MINUTES))
+  local total=$((IDLE_MINUTES + 2 * LOAD_MINUTES + COOLDOWN_MINUTES + 2))
   log "benchmark run ${RUN##*/}: about ${total} min (idle ${IDLE_MINUTES}, load ${LOAD_MINUTES} per mode, cool-down ${COOLDOWN_MINUTES})"
   phase idle "$IDLE_MINUTES"
   phase load-pods "$LOAD_MINUTES" load pods
   phase load-substrate "$LOAD_MINUTES" load substrate
   phase cooldown "$COOLDOWN_MINUTES"
+  if [ "$WAKE_PROBE" = on ]; then
+    # Substrate first: its actors have now been idle for the whole cool-down.
+    phase wake-substrate 0 wake substrate
+    phase wake-pods 0 wake pods
+  fi
   k get actors.ate.dev -A > "$RUN/actors.txt" 2>&1 || true
   k get pods -A -o wide > "$RUN/pods.txt" 2>&1 || true
   cmd_report "$RUN"
 }
 
 model_args() {
-  printf '%s\n' --preset "$PRICE_PRESET" --fleet "$FLEET" --duty "$DUTY" --idle-gap "$((INTERVAL * 4))"
+  printf '%s\n' --preset "$PRICE_PRESET" --fleet "$FLEET" --duty "$DUTY" --idle-gap "$((INTERVAL * 4))" \
+    --node-cpu "$NODE_CPU" --node-mem-gib "$NODE_MEMORY_GIB" --node-pods "$NODE_PODS" --packable "$NODE_PACKABLE" \
+    --sweep-active "$ACTIVE"
   [ -n "$PRICE_CPU" ] && printf '%s\n' --price-cpu "$PRICE_CPU"
   [ -n "$PRICE_MEM" ] && printf '%s\n' --price-mem "$PRICE_MEM"
   [ -n "$PRICE_STORAGE" ] && printf '%s\n' --price-storage "$PRICE_STORAGE"
@@ -384,10 +484,17 @@ cmd_report() {
   [ -n "$run" ] || run="$(ls -d "$RESULTS_DIR"/2* 2>/dev/null | tail -1)"
   [ -n "$run" ] && [ -f "$run/phases.csv" ] || die "no benchmark run found in ${RESULTS_DIR} (./deploy.sh run)"
   local_prom
+  local_opencost
+  [ -z "$OPENCOST_URL" ] || args+=(--opencost "$OPENCOST_URL")
   while IFS= read -r a; do args+=("$a"); done < <(model_args)
   python3 "$HERE/cost_model.py" --prometheus "$PROM_URL" --phases "$run/phases.csv" \
-    --latency "$run"/loadgen-*.jsonl "${args[@]}" --out "$run/report.md" --json "$run/report.json"
+    --latency "$run"/loadgen-*.jsonl "$run"/wake-*.jsonl "${args[@]}" --out "$run/report.md" --json "$run/report.json"
   stop_pf
+  # Time to first response -> savings-exporter -> Prometheus -> dashboard
+  if python3 -c "import json,sys; d=json.load(open(sys.argv[1])).get('first_response'); sys.exit(0 if d else 1)" "$run/report.json" 2>/dev/null; then
+    python3 -c "import json,sys; print(json.dumps(json.load(open(sys.argv[1]))['first_response']))" "$run/report.json" > "$TMP_WORK/fr.json"
+    configmap agent-savings-latency first_response.json="$TMP_WORK/fr.json" | kapply
+  fi
   ok "report: ${run}/report.md"
   sed -n '/^## What the cluster did/,/^## Unit costs/p' "$run/report.md" | sed '$d'
 }
@@ -399,10 +506,29 @@ cmd_model() {
   python3 "$HERE/cost_model.py" "${args[@]}" "$@"
 }
 
+cmd_assess() {
+  need python3; need kubectl
+  local args=() a
+  [ -n "$ASSESS_NAMESPACES" ] && args+=(--namespace "$ASSESS_NAMESPACES")
+  [ -n "$ASSESS_SELECTOR" ] && args+=(--selector "$ASSESS_SELECTOR")
+  [ -n "${KUBE_CONTEXT:-}" ] && args+=(--context "$KUBE_CONTEXT")
+  if [ -n "$PROMETHEUS_LOCAL_URL" ] || k -n "$MONITORING_NS" get svc prometheus-server >/dev/null 2>&1; then
+    local_prom; args+=(--prometheus "$PROM_URL" --window "$ASSESS_WINDOW")
+  else
+    warn "no Prometheus found: busy agents are ASSUMED from --duty (./deploy.sh monitoring, then wait a while, for measured ones)"
+  fi
+  args+=(--preset "$PRICE_PRESET" --node-cpu "$NODE_CPU" --node-mem-gib "$NODE_MEMORY_GIB" --node-pods "$NODE_PODS" --packable "$NODE_PACKABLE")
+  [ -n "$PRICE_CPU" ] && args+=(--price-cpu "$PRICE_CPU")
+  [ -n "$PRICE_MEM" ] && args+=(--price-mem "$PRICE_MEM")
+  [ -n "$PRICE_STORAGE" ] && args+=(--price-storage "$PRICE_STORAGE")
+  mkdir -p "$RESULTS_DIR"
+  python3 "$HERE/assess.py" "${args[@]}" "$@" --json "$RESULTS_DIR/assess-$(date +%Y%m%d-%H%M%S).json"
+}
+
 cmd_dashboard() {
   [ "$GRAFANA" = install ] || die "GRAFANA=none: import monitoring/dashboard.json into your Grafana"
   local pw; pw="$(k -n "$MONITORING_NS" get secret grafana -o jsonpath='{.data.admin-password}' | base64 -d)"
-  echo "Grafana: http://localhost:3001  (admin / ${pw})  dashboard: Agent savings > Agent savings: Deployments vs Agent Substrate"
+  echo "Grafana: http://localhost:3001  (admin / ${pw})  folder 'Agent savings': the benchmark dashboard and the assessment of your own agent pods"
   exec kubectl ${KCTX[@]+"${KCTX[@]}"} -n "$MONITORING_NS" port-forward svc/grafana 3001:80
 }
 
@@ -463,6 +589,7 @@ case "$action" in
   load) cmd_load "$@" ;;
   report) cmd_report "${1:-}" ;;
   model) cmd_model "$@" ;;
+  assess) cmd_assess "$@" ;;
   dashboard) cmd_dashboard ;;
   opencost) cmd_opencost ;;
   status) cmd_status ;;

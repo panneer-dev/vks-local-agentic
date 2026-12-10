@@ -19,6 +19,18 @@ metadata: {name: agent-savings-exporter, labels: {agentpoc.dev/demo: agent-savin
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: agent-savings-exporter}
 subjects: [{kind: ServiceAccount, name: savings-exporter, namespace: __NS__}]
 ---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: savings-exporter, namespace: __NS__, labels: {agentpoc.dev/demo: agent-savings}}
+rules:
+- {apiGroups: [""], resources: [configmaps], resourceNames: [agent-savings-latency], verbs: [get]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: savings-exporter, namespace: __NS__, labels: {agentpoc.dev/demo: agent-savings}}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: savings-exporter}
+subjects: [{kind: ServiceAccount, name: savings-exporter, namespace: __NS__}]
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -46,6 +58,12 @@ spec:
         - {name: PRICE_CPU_CORE_HOUR, value: "__PRICE_CPU__"}
         - {name: PRICE_MEMORY_GIB_HOUR, value: "__PRICE_MEM__"}
         - {name: PRICE_STORAGE_GB_MONTH, value: "__PRICE_STORAGE__"}
+        - {name: NODE_CPU, value: "__NODE_CPU__"}
+        - {name: NODE_MEMORY_GIB, value: "__NODE_MEMORY_GIB__"}
+        - {name: NODE_PODS, value: "__NODE_PODS__"}
+        - {name: NODE_PACKABLE, value: "__NODE_PACKABLE__"}
+        - name: POD_NAMESPACE
+          valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
         ports: [{name: metrics, containerPort: 9101}]
         resources: {requests: {cpu: 10m, memory: 32Mi}, limits: {memory: 64Mi}}
         securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}

@@ -102,6 +102,49 @@ def measure(base, phases):
     return out
 
 
+# ------------------------------------------------------------------- OpenCost ----
+def opencost_phases(oc, prom, phases):
+    """OpenCost's CPU and memory $ per mode for each phase.
+
+    OpenCost allocates each pod max(request, usage) of CPU and memory over the window and
+    prices it at the node's $/vCPU-hour and $/GiB-hour (custom pricing = our prices). Pods
+    are mapped to modes with the exporter's agent_savings:pod_role series."""
+    out = {}
+    for name, start, end in phases:
+        dur = max(60, int(end - start))
+        roles = {}
+        for r in prom_query(prom, "max by (namespace, pod, mode) (max_over_time(agent_savings:pod_role[%ds]))" % dur, end):
+            m = r["metric"]
+            roles[(m.get("namespace"), m.get("pod"))] = m.get("mode")
+        q = urllib.parse.urlencode({"window": "%d,%d" % (int(start), int(end)), "aggregate": "namespace,pod",
+                                    "resolution": "1m"})
+        with urllib.request.urlopen(oc.rstrip("/") + "/allocation?" + q, timeout=60) as r:
+            body = json.load(r)
+        sets = body.get("data") or []
+        if isinstance(sets, dict):
+            sets = [sets]
+        sums = {}
+        for st in sets:
+            for key, a in (st or {}).items():
+                if not isinstance(a, dict):
+                    continue
+                props = a.get("properties") or {}
+                ns, pod = props.get("namespace"), props.get("pod")
+                if not (ns and pod) and "/" in key:
+                    ns, pod = key.split("/", 1)
+                mode = roles.get((ns, pod))
+                if not mode:
+                    continue
+                d = sums.setdefault(mode, {"cpu": 0.0, "ram": 0.0, "pods": set()})
+                d["cpu"] += float(a.get("cpuCost") or 0)
+                d["ram"] += float(a.get("ramCost") or 0)
+                d["pods"].add((ns, pod))
+        hours = max(end - start, 60) / 3600.0
+        out[name] = {m: {"cpu": d["cpu"], "ram": d["ram"], "pods": len(d["pods"]),
+                         "monthly": (d["cpu"] + d["ram"]) / hours * HOURS} for m, d in sums.items()}
+    return out
+
+
 # -------------------------------------------------------------------- latency ----
 def pct(xs, p):
     if not xs:
@@ -126,7 +169,9 @@ def latency(files, idle_gap):
                             pass
     out = {}
     for mode in sorted({r.get("mode") for r in recs if r.get("mode")}):
-        rs = [r for r in recs if r.get("mode") == mode]
+        rs = [r for r in recs if r.get("mode") == mode and r.get("kind", "load") == "load"]
+        if not rs:
+            continue
         ok = [r for r in rs if r.get("ok")]
         cold = [r["ms"] for r in ok if r.get("gap_s") is None or r["gap_s"] > idle_gap]
         warm = [r["ms"] for r in ok if r.get("gap_s") is not None and r["gap_s"] <= idle_gap]
@@ -134,6 +179,32 @@ def latency(files, idle_gap):
                      "p95": pct([r["ms"] for r in ok], .95), "cold_n": len(cold), "cold_p50": pct(cold, .5),
                      "cold_p95": pct(cold, .95), "warm_n": len(warm), "warm_p50": pct(warm, .5),
                      "warm_p95": pct(warm, .95)}
+    return out
+
+
+def first_response(files):
+    """From the wake/warm sweep: time to first response of an idle agent vs right after."""
+    recs = []
+    for pattern in files:
+        for path in glob.glob(pattern):
+            with open(path) as f:
+                for line in f:
+                    if line.startswith("{"):
+                        try:
+                            r = json.loads(line)
+                        except ValueError:
+                            continue
+                        if r.get("kind") in ("wake", "warm"):
+                            recs.append(r)
+    out = {}
+    for mode in sorted({r["mode"] for r in recs}):
+        wake = [r["ms"] for r in recs if r["mode"] == mode and r["kind"] == "wake" and r.get("ok")]
+        warm = [r["ms"] for r in recs if r["mode"] == mode and r["kind"] == "warm" and r.get("ok")]
+        n = len([r for r in recs if r["mode"] == mode and r["kind"] == "wake"])
+        d = {"agents": n, "ok": len(wake), "wake_p50": pct(wake, .5), "wake_p95": pct(wake, .95),
+             "wake_max": max(wake) if wake else None, "warm_p50": pct(warm, .5), "warm_p95": pct(warm, .95)}
+        d["overhead_p50"] = (d["wake_p50"] - d["warm_p50"]) if wake and warm else None
+        out[mode] = d
     return out
 
 
@@ -175,6 +246,13 @@ def inputs_from(measured, args):
     }
 
 
+def nodes_for(cpu, mem_bytes, pods, args):
+    """Nodes of the --node-* shape needed to hold these requests (ASSUMED shape and packing)."""
+    f = args.packable
+    return max(1, math.ceil(max(cpu / (args.node_cpu * f), mem_bytes / (args.node_mem_gib * GIB * f),
+                                pods / float(args.node_pods - args.node_system_pods))))
+
+
 def project(inp, price, fleet, duty, args):
     """Monthly $ per mode for each fleet size and duty cycle."""
     cpu_p, mem_p, sto_p = price["cpu"], price["mem"], price["storage"]
@@ -189,8 +267,14 @@ def project(inp, price, fleet, duty, args):
             pods_m = n * args.replicas * agent_hr * HOURS
             snap_m = n * args.snapshot_mb / 1024.0 * sto_p
             sub_m = (workers * worker_hr + control_hr) * HOURS + snap_m
+            pods_nodes = nodes_for(n * args.replicas * inp["agent_cpu"].v, n * args.replicas * inp["agent_mem"].v,
+                                   n * args.replicas, args)
+            sub_nodes = nodes_for(workers * inp["worker_cpu"].v + inp["control_cpu"].v,
+                                  workers * inp["worker_mem"].v + inp["control_mem"].v,
+                                  workers + args.control_pods, args)
             rows.append({"n": n, "duty": d, "workers": workers, "pods": pods_m, "substrate": sub_m,
-                         "snap": snap_m, "saving": (1 - sub_m / pods_m) if pods_m else None})
+                         "snap": snap_m, "saving": (1 - sub_m / pods_m) if pods_m else None,
+                         "pods_nodes": pods_nodes, "substrate_nodes": sub_nodes})
     return rows, agent_hr, worker_hr, control_hr
 
 
@@ -222,7 +306,7 @@ def fmt(v, unit=""):
     return ("%.3f" % v).rstrip("0").rstrip(".") if isinstance(v, float) else str(v)
 
 
-def report(args, measured, lat, inp, rows, agent_hr, worker_hr, control_hr):
+def report(args, measured, lat, inp, rows, agent_hr, worker_hr, control_hr, oc=None, fr=None):
     p = args.price
     L = ["# Agent savings: Deployments vs Agent Substrate", ""]
     L.append("Every number is tagged **MEASURED** (this cluster, this run), **PRICE** (your inputs) "
@@ -252,6 +336,56 @@ def report(args, measured, lat, inp, rows, agent_hr, worker_hr, control_hr):
                     fmt(row.get((mode, "memory_used_bytes")), "GiB"),
                     fmt(hr * HOURS if hr is not None else None, "$")))
         L.append("")
+    if fr:
+        L += ["## Time to first response (MEASURED)", "",
+              "After the cool-down, every agent got one request (*wake*) and then one more right away (*warm*), "
+              "%d at a time. On Substrate a wake restores the agent's suspended actor onto a worker; a "
+              "Deployment's pod was running all along. Both include the model's answer, so *wake overhead* "
+              "(wake p50 - warm p50) is the part Substrate adds. If Substrate had not suspended the actors yet "
+              "(its idle timeout is longer than the cool-down), wake and warm look alike: lengthen "
+              "COOLDOWN_MINUTES." % args.sweep_active, "",
+              "| Mode | Agents woken (ok) | Wake p50 | Wake p95 | Wake max | Warm p50 | Warm p95 | Wake overhead (p50) |",
+              "|---|---|---|---|---|---|---|---|"]
+        for mode, d in fr.items():
+            L.append("| %s | %d (%d) | %s | %s | %s | %s | %s | %s |" % (
+                mode, d["agents"], d["ok"], fmt(d["wake_p50"], "ms"), fmt(d["wake_p95"], "ms"),
+                fmt(d["wake_max"], "ms"), fmt(d["warm_p50"], "ms"), fmt(d["warm_p95"], "ms"),
+                fmt(d["overhead_p50"], "ms")))
+        L.append("")
+    if measured:
+        name = args.unit_phase if args.unit_phase in measured else next(iter(measured))
+        row = measured[name][2]
+        L += ["## Nodes each mode needs (MEASURED requests, ASSUMED node shape)", "",
+              "Requests of each mode in the %s phase, packed onto %s vCPU / %s GiB nodes at %.0f%% with "
+              "%d pod slots. On the local cluster both modes share the same node(s); this is what each "
+              "would need on its own." % (name, args.node_cpu, args.node_mem_gib, args.packable * 100,
+                                          args.node_pods - args.node_system_pods), "",
+              "| Mode | Agents | Pods | CPU req | Mem req | Nodes needed |", "|---|---|---|---|---|---|"]
+        for mode in ("pods", "substrate"):
+            c, m, p = (row.get((mode, "cpu_requests_cores")), row.get((mode, "memory_requests_bytes")),
+                       row.get((mode, "pods_running")))
+            if c is None or m is None or p is None:
+                continue
+            L.append("| %s | %s | %s | %s | %s | %d |" % (mode, fmt(row.get((mode, "agents"))), fmt(p), fmt(c),
+                                                       fmt(m, "GiB"), nodes_for(c, m, p, args)))
+        L.append("")
+    if oc:
+        L += ["## OpenCost: $ from CPU and memory (MEASURED allocation x PRICE)", "",
+              "OpenCost's allocation API for each phase window. OpenCost charges each pod max(request, usage) "
+              "of CPU and memory at the same $/vCPU-hour and $/GiB-hour, so it can differ a little from the "
+              "requests-only table above (a pod using more than it requests costs more here).", "",
+              "| Phase | Mode | Pods priced | CPU $ in phase | Memory $ in phase | $/month at this rate | $/agent-month |",
+              "|---|---|---|---|---|---|---|"]
+        for name, modes in oc.items():
+            for mode in ("pods", "substrate", "substrate-shared"):
+                d = modes.get(mode)
+                if not d:
+                    continue
+                agents = (measured.get(name, (0, 0, {}))[2].get((mode, "agents")) if measured else None)
+                L.append("| %s | %s | %d | %s | %s | %s | %s |" % (
+                    name, mode, d["pods"], fmt(d["cpu"], "$"), fmt(d["ram"], "$"), fmt(d["monthly"], "$"),
+                    fmt(d["monthly"] / agents, "$") if agents else "n/a"))
+        L.append("")
     if lat:
         L += ["## Latency seen by callers (MEASURED)", "",
               "From the load generator. *After idle* = an agent's first request in the run, or one that came "
@@ -278,6 +412,8 @@ def report(args, measured, lat, inp, rows, agent_hr, worker_hr, control_hr):
           "| Warm spare workers | %s | ASSUMED |" % args.warm_workers,
           "| Smallest pool | %s | %s |" % (args.min_workers, getattr(args, "min_workers_kind", "PRICE/flag")),
           "| Snapshot size per agent | %s MB | ASSUMED |" % args.snapshot_mb,
+          "| Node shape | %s vCPU, %s GiB, %d pods, %.0f%% packable | ASSUMED |" % (
+              args.node_cpu, args.node_mem_gib, args.node_pods, args.packable * 100),
           "| Replicas per baseline agent | %s | ASSUMED |" % args.replicas,
           "| Substrate control plane | fixed, does not grow with fleet size | ASSUMED |", "",
           "Hourly: baseline agent %s, Substrate worker %s, Substrate control plane %s." % (
@@ -285,12 +421,15 @@ def report(args, measured, lat, inp, rows, agent_hr, worker_hr, control_hr):
     L += ["## Projection to other fleet sizes (MODELED)", "",
           "Pods: every agent keeps its pod. Substrate: workers = max(min pool, ceil(agents x duty x peak / "
           "actors per worker) + warm spares), plus the fixed control plane and snapshot storage.", "",
-          "| Agents | Active (duty) | Pods $/month | Substrate workers | Substrate $/month | of which snapshots | Saving |",
-          "|---|---|---|---|---|---|---|"]
+          "Nodes: how many %s vCPU / %s GiB nodes (%.0f%% packable, %d pod slots of which %d taken by "
+          "system pods) the agents of each mode need on their own (ASSUMED node shape)." % (
+              args.node_cpu, args.node_mem_gib, args.packable * 100, args.node_pods, args.node_system_pods), "",
+          "| Agents | Active (duty) | Pods $/month | Pods nodes | Substrate workers | Substrate nodes | Substrate $/month | of which snapshots | Saving |",
+          "|---|---|---|---|---|---|---|---|---|"]
     for r in rows:
-        L.append("| {:,} | {:.0%} | {} | {} | {} | {} | {} |".format(
-            r["n"], r["duty"], fmt(r["pods"], "$"), r["workers"], fmt(r["substrate"], "$"), fmt(r["snap"], "$"),
-            fmt(r["saving"], "%")))
+        L.append("| {:,} | {:.0%} | {} | {} | {} | {} | {} | {} | {} |".format(
+            r["n"], r["duty"], fmt(r["pods"], "$"), r["pods_nodes"], r["workers"], r["substrate_nodes"],
+            fmt(r["substrate"], "$"), fmt(r["snap"], "$"), fmt(r["saving"], "%")))
     L.append("")
     L += ["Break-even fleet size (Substrate cheaper from this many agents):", ""]
     for d in args.duty:
@@ -319,13 +458,14 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--prometheus", help="Prometheus base URL, e.g. http://localhost:19090")
     ap.add_argument("--phases", help="phases.csv from deploy.sh run (phase,start_epoch,end_epoch)")
+    ap.add_argument("--opencost", help="OpenCost API base URL, e.g. http://localhost:19003 (needs --prometheus)")
     ap.add_argument("--latency", nargs="*", default=[], help="loadgen JSONL files (globs ok)")
     ap.add_argument("--unit-phase", default="idle", help="phase whose averages give the unit costs (default idle)")
     ap.add_argument("--preset", default="gke-autopilot", choices=sorted(PRESETS))
     ap.add_argument("--price-cpu", type=float, help="$ per vCPU-hour")
     ap.add_argument("--price-mem", type=float, help="$ per GiB-hour")
     ap.add_argument("--price-storage", type=float, help="$ per GB-month (snapshots)")
-    ap.add_argument("--fleet", default="10,100,1000,10000")
+    ap.add_argument("--fleet", default="10,50,100,1000,10000")
     ap.add_argument("--duty", default="0.01,0.05,0.2", help="fraction of agents active at the same moment")
     ap.add_argument("--peak-factor", type=float, default=2.0)
     ap.add_argument("--actors-per-worker", type=float, default=1.0)
@@ -333,6 +473,13 @@ def main(argv=None):
     ap.add_argument("--min-workers", type=int, help="smallest pool kept (default: the measured WorkerPool size, else 3)")
     ap.add_argument("--snapshot-mb", type=float, default=50.0)
     ap.add_argument("--replicas", type=int, default=1)
+    ap.add_argument("--node-cpu", type=float, default=4.0, help="node vCPU (ASSUMED shape)")
+    ap.add_argument("--node-mem-gib", type=float, default=16.0, help="node memory GiB")
+    ap.add_argument("--node-pods", type=int, default=110, help="max pods per node (kubelet default)")
+    ap.add_argument("--node-system-pods", type=int, default=10, help="pod slots DaemonSets/system pods take")
+    ap.add_argument("--packable", type=float, default=0.85, help="share of a node pods can request")
+    ap.add_argument("--control-pods", type=int, default=6, help="Substrate control-plane pods (for pod slots)")
+    ap.add_argument("--sweep-active", type=int, default=5, help="(report text) agents woken at a time")
     ap.add_argument("--idle-gap", type=int, default=120, help="seconds without a request that count as idle")
     # ASSUMED fallbacks when nothing was measured
     ap.add_argument("--agent-cpu", type=float, default=0.1)
@@ -361,13 +508,20 @@ def main(argv=None):
     if args.prometheus and args.phases:
         measured = measure(args.prometheus, read_phases(args.phases))
     lat = latency(args.latency, args.idle_gap) if args.latency else {}
+    fr = first_response(args.latency) if args.latency else {}
+    oc = {}
+    if args.opencost and args.prometheus and args.phases:
+        try:
+            oc = opencost_phases(args.opencost, args.prometheus, read_phases(args.phases))
+        except Exception as e:  # noqa: BLE001 - report still useful without it
+            print("OpenCost not used: %s" % e, file=sys.stderr)
     inp = inputs_from(measured, args)
     if args.min_workers is None:
         w = inp.get("workers_now")
         args.min_workers = int(round(w.v)) if w else 3
         args.min_workers_kind = "MEASURED pool size" if w else "ASSUMED"
     rows, agent_hr, worker_hr, control_hr = project(inp, price, args.fleet, args.duty, args)
-    text = report(args, measured, lat, inp, rows, agent_hr, worker_hr, control_hr)
+    text = report(args, measured, lat, inp, rows, agent_hr, worker_hr, control_hr, oc, fr)
     if args.out:
         with open(args.out, "w") as f:
             f.write(text + "\n")
@@ -376,7 +530,7 @@ def main(argv=None):
         print(text)
     if args.json:
         with open(args.json, "w") as f:
-            json.dump({"price": price, "latency": lat, "projection": rows,
+            json.dump({"price": price, "latency": lat, "first_response": fr, "opencost": oc, "projection": rows,
                        "inputs": {k: (v.v, v.kind) for k, v in inp.items() if v},
                        "measured": {ph: {"%s/%s" % k: v for k, v in r[2].items()} for ph, r in measured.items()}},
                       f, indent=2)
@@ -385,6 +539,7 @@ def main(argv=None):
 
 def self_test():
     class A:
+        node_cpu, node_mem_gib, node_pods, node_system_pods, packable, control_pods = 4.0, 16.0, 110, 10, 0.85, 6
         peak_factor, actors_per_worker, warm_workers, min_workers = 2.0, 1.0, 2, 3
         snapshot_mb, replicas, unit_phase = 50.0, 1, "idle"
         agent_cpu, agent_mem_gib, worker_cpu, worker_mem_gib, control_cpu, control_mem_gib = .1, .25, .5, 1, 1, 2
@@ -411,6 +566,17 @@ def self_test():
     assert inp["worker_mem"].v == GIB and inp["control_cpu"].v == 0.8
     assert break_even(agent_hr, worker_hr, control_hr, 0.05, a) is not None
     assert pct([1, 2, 3, 4], .5) == 2.5
+    # 50 agents x 0.1 CPU = 5 CPU -> 2 nodes of 4 x 0.85; 250 pods -> 3 nodes by pod slots
+    assert nodes_for(5.0, 50 * 0.25 * GIB, 50, a) == 2
+    assert nodes_for(0.1, GIB, 250, a) == 3
+    import tempfile
+    with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as f:
+        for mode, ms in (("pods", (100, 90)), ("substrate", (900, 100))):
+            f.write(json.dumps({"mode": mode, "kind": "wake", "ok": True, "ms": ms[0]}) + "\n")
+            f.write(json.dumps({"mode": mode, "kind": "warm", "ok": True, "ms": ms[1]}) + "\n")
+    fr = first_response([f.name])
+    assert fr["substrate"]["overhead_p50"] == 800 and fr["pods"]["overhead_p50"] == 10, fr
+    assert latency([f.name], 120) == {}   # sweep requests are not load requests
     print("self-test ok")
     return 0
 
