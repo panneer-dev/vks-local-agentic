@@ -450,6 +450,24 @@ def report(args, measured, lat, inp, rows, agent_hr, worker_hr, control_hr, oc=N
     return "\n".join(L)
 
 
+SECTION_KEYS = {"prices": "## Prices", "measured": "## What the cluster did", "first-response": "## Time to first",
+                "nodes": "## Nodes each", "opencost": "## OpenCost", "latency": "## Latency",
+                "units": "## Unit costs", "projection": "## Projection", "notes": "## Read this"}
+
+
+def only_sections(text, wanted):
+    keys = [w.strip() for w in wanted.split(",") if w.strip()]
+    bad = [k for k in keys if k not in SECTION_KEYS]
+    if bad:
+        raise SystemExit("--sections: unknown %s (choose from %s)" % (", ".join(bad), ", ".join(SECTION_KEYS)))
+    parts = text.split("\n## ")
+    out = [parts[0].split("\n")[0]]  # title
+    for part in parts[1:]:
+        if any(("## " + part).startswith(SECTION_KEYS[k]) for k in keys):
+            out.append("## " + part.rstrip())
+    return "\n\n".join(out) + "\n"
+
+
 def parse_list(s, conv):
     return [conv(x) for x in s.split(",") if x.strip()]
 
@@ -460,6 +478,9 @@ def main(argv=None):
     ap.add_argument("--phases", help="phases.csv from deploy.sh run (phase,start_epoch,end_epoch)")
     ap.add_argument("--opencost", help="OpenCost API base URL, e.g. http://localhost:19003 (needs --prometheus)")
     ap.add_argument("--latency", nargs="*", default=[], help="loadgen JSONL files (globs ok)")
+    ap.add_argument("--now-minutes", type=int, help="no run: treat the last N minutes as one phase 'now'")
+    ap.add_argument("--sections", help="print only these sections: prices, measured, first-response, nodes, "
+                    "opencost, latency, units, projection, notes (comma-separated)")
     ap.add_argument("--unit-phase", default="idle", help="phase whose averages give the unit costs (default idle)")
     ap.add_argument("--preset", default="gke-autopilot", choices=sorted(PRESETS))
     ap.add_argument("--price-cpu", type=float, help="$ per vCPU-hour")
@@ -505,14 +526,20 @@ def main(argv=None):
     args.duty = parse_list(args.duty, float)
 
     measured = {}
-    if args.prometheus and args.phases:
-        measured = measure(args.prometheus, read_phases(args.phases))
+    phases = read_phases(args.phases) if args.phases else []
+    if args.now_minutes and not phases:
+        import time
+        end = time.time()
+        phases = [("now", end - args.now_minutes * 60, end)]
+        args.unit_phase = "now"
+    if args.prometheus and phases:
+        measured = measure(args.prometheus, phases)
     lat = latency(args.latency, args.idle_gap) if args.latency else {}
     fr = first_response(args.latency) if args.latency else {}
     oc = {}
-    if args.opencost and args.prometheus and args.phases:
+    if args.opencost and args.prometheus and phases:
         try:
-            oc = opencost_phases(args.opencost, args.prometheus, read_phases(args.phases))
+            oc = opencost_phases(args.opencost, args.prometheus, phases)
         except Exception as e:  # noqa: BLE001 - report still useful without it
             print("OpenCost not used: %s" % e, file=sys.stderr)
     inp = inputs_from(measured, args)
@@ -522,6 +549,8 @@ def main(argv=None):
         args.min_workers_kind = "MEASURED pool size" if w else "ASSUMED"
     rows, agent_hr, worker_hr, control_hr = project(inp, price, args.fleet, args.duty, args)
     text = report(args, measured, lat, inp, rows, agent_hr, worker_hr, control_hr, oc, fr)
+    if args.sections:
+        text = only_sections(text, args.sections)
     if args.out:
         with open(args.out, "w") as f:
             f.write(text + "\n")

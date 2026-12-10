@@ -43,8 +43,10 @@ COMMANDS
   models                   list suggested local models
   status                   kubecontext and pods of every component namespace
   example list             list example plugins and their actions
-  example NAME [ACTION] [args]
-                           run examples/NAME/deploy.sh ACTION (no action: its help)
+  example NAME [ACTION] [flags]
+                           run examples/NAME/deploy.sh ACTION; every example takes flags
+                           (agentpocctl example NAME --help lists its actions and flags)
+  help [install|NAME]      this text, the installer's flags, or an example's flags
   config init [FILE]       write config.example.env to FILE (default: ./config.env)
   config show              print the effective non-empty settings from the config file
   version                  print versions of agentpocctl and the pinned components
@@ -53,9 +55,15 @@ EXAMPLES
   agentpocctl config init && $EDITOR config.env
   agentpocctl --profile local-dev install
   agentpocctl verify
-  agentpocctl example pod-security up
-  agentpocctl example pod-security offender
+  agentpocctl install --help
+  agentpocctl example hello up --model-config agentgateway-model
+  agentpocctl example pod-security up --scan-mode live,scheduled --admission warn
   agentpocctl example pod-security scan
+  agentpocctl example agentgateway-showcase run --only guardrails,mcp --pause
+  agentpocctl example agent-savings up --preset fleet50
+  agentpocctl example agent-savings run --load-minutes 10 --price-cpu 0.031
+  agentpocctl example agent-savings assess -n my-agents
+  agentpocctl help agent-savings
 
 EXAMPLE PLUGINS
   Any directory with a deploy.sh under examples/ or in AGENTPOC_EXAMPLES_PATH (colon-
@@ -74,7 +82,7 @@ while [ $# -gt 0 ]; do
     --config)  [ $# -ge 2 ] || die "--config needs a file"; CONFIG="$2"; shift 2;;
     --profile) [ $# -ge 2 ] || die "--profile needs a name"; PROFILE="$2"; shift 2;;
     --context) [ $# -ge 2 ] || die "--context needs a name"; CONTEXT="$2"; shift 2;;
-    -h|--help|help) usage; exit 0;;
+    -h|--help) usage; exit 0;;
     -*) die "unknown global flag $1 (installer flags go after the command: agentpocctl install $1 ...)";;
     *) break;;
   esac
@@ -160,6 +168,10 @@ example_run() {
   local dir actions action
   dir=$(example_dir "$name") || die "no example named ${name} (agentpocctl example list)"
   action="${1:-help}"; [ $# -eq 0 ] || shift
+  case "$action" in
+    -h|--help) action=help;;
+    -*) die "put the action first: agentpocctl example ${name} ACTION [flags]  (agentpocctl example ${name} --help)";;
+  esac
   actions=$(example_meta "$dir" ACTIONS || true)
   if [ -n "$actions" ] && [ "$action" != help ]; then
     case " $actions " in *" $action "*) ;; *) die "${name} has no action ${action} (actions: ${actions})";; esac
@@ -233,5 +245,11 @@ case "$CMD" in
   status)  cmd_status;;
   config)  cmd_config "$@";;
   version|--version) cmd_version;;
+  help)
+    case "${1:-}" in
+      "") usage;;
+      install|preflight|verify) installer --help;;
+      *) example_run "$1" help;;
+    esac;;
   *) die "unknown command ${CMD} (agentpocctl --help)";;
 esac

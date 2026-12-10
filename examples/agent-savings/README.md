@@ -13,16 +13,31 @@ Both modes get the same system prompt, no tools, and reach the model the same wa
 (ModelConfig / client → Agent Gateway → LLM), so the model cost is identical and left out.
 
 ```bash
-./agentpocctl example agent-savings monitoring   # Prometheus + kube-state-metrics + OpenCost + Grafana with the dashboard
-./agentpocctl example agent-savings up           # 10 agents per mode (AGENT_SAVINGS_AGENTS, or a preset below)
-./agentpocctl example agent-savings run          # ~20 min: idle, load on pods, load on Substrate, cool-down, report
-./agentpocctl example agent-savings dashboard    # Grafana on http://localhost:3001
-./agentpocctl example agent-savings model --fleet 100,1000,10000 --duty 0.02   # projection only, no cluster
-./agentpocctl example agent-savings assess -n my-agents     # YOUR running agent pods: cost today vs on Substrate
+./agentpocctl example agent-savings monitoring                 # Prometheus + kube-state-metrics + OpenCost + Grafana
+./agentpocctl example agent-savings up --preset fleet50        # or --agents N --pod-cpu 50m --pod-memory 128Mi
+./agentpocctl example agent-savings run                        # idle, load, cool-down, cold-start test, report
+./agentpocctl example agent-savings dashboard --port 3001
 ./agentpocctl example agent-savings down --all
 ```
 
-(`./examples/agent-savings/deploy.sh ACTION` works the same without agentpocctl.)
+Every item also runs on its own, and every setting is a flag (`--help` lists them all):
+
+| Item | Command |
+|---|---|
+| Monitoring only, or parts of it | `monitoring [--no-opencost] [--no-grafana] [--prometheus URL --prometheus-local-url URL]` |
+| OpenCost only (e.g. after changing prices) | `opencost --price-cpu 0.031 --price-mem 0.004` |
+| Fleet size | `up --preset small\|fleet50\|fleet100` or `up --agents 75 --pod-cpu 50m --pod-memory 128Mi` |
+| Selected benchmark phases | `run --phases idle,load` (also `load-pods`, `load-substrate`, `cooldown`, `wake`, `wake-pods`, `wake-substrate`) |
+| One load phase | `load pods\|substrate\|both 5 --active 8 --interval 15` |
+| Cold-start test only | `wake both --wait 15` (idle 15 min first so Substrate suspends the actors) |
+| Nodes needed | `nodes --node-cpu 8 --node-memory-gib 32 --fleet 50,500` |
+| Report without a run | `report --now --now-minutes 30`; a past run: `report results/<time>` |
+| Cost projection only | `model --fleet 50,1000 --duty 0.02,0.1 --price-preset custom --price-cpu 0.03 --price-mem 0.004` |
+| Your own agent pods | `assess -n team-a-agents` or `assess -l app=agent -A` (`--` passes more flags to assess.py) |
+| Grafana | `dashboard --port 3005` |
+| Effective settings | `config [flags]` |
+
+(`./examples/agent-savings/deploy.sh ACTION [flags]` works the same without agentpocctl.)
 
 ## Your own agent pods: cost today vs on Substrate
 
@@ -132,12 +147,12 @@ during the run:
 ```bash
 # a cluster with room for 50 baseline pods next to kagent + Substrate (~8 GiB of their own)
 ./agentpocctl install --create-cluster --workers 1 --worker-memory 8g --scale workerpool=6
-AGENT_SAVINGS_PRESET=fleet50 ./agentpocctl example agent-savings up
-AGENT_SAVINGS_PRESET=fleet50 ./agentpocctl example agent-savings run
+./agentpocctl example agent-savings up --preset fleet50
+./agentpocctl example agent-savings run --preset fleet50
 ```
 
-Put `AGENT_SAVINGS_PRESET=fleet50` in `config.env` to keep it; any key you set yourself wins
-over the preset. `up` first compares what the baseline pods need with the cluster's unrequested
+Put `AGENT_SAVINGS_PRESET=fleet50` in `config.env` to keep it; any flag or key you set yourself
+wins over the preset. `up` first compares what the baseline pods need with the cluster's unrequested
 CPU, memory and pod slots and warns if some would stay Pending (Pending pods aren't counted as
 running, which would flatter the pods mode). The point of 50+: the pods mode shows 50+ running
 pods all run long, while Substrate keeps its few workers and the Actors count climbs as agents
@@ -212,15 +227,20 @@ agent over time, idle cost, running pods, CPU and memory requested vs used, acto
 Substrate pods by role and WorkerPool size, baseline request rate. Substrate is blue, Pods
 orange, in every panel.
 
-**Bring your own Prometheus/Grafana:** `AGENT_SAVINGS_PROMETHEUS=<in-cluster URL>`,
-`AGENT_SAVINGS_PROMETHEUS_LOCAL_URL=<URL reachable from your Mac>`, load the recording rules
+**Bring your own Prometheus/Grafana:** `monitoring --prometheus <in-cluster URL>
+--prometheus-local-url <URL reachable from your Mac> --no-grafana`, load the recording rules
 there, make sure it scrapes kube-state-metrics, cAdvisor and pods annotated
-`prometheus.io/scrape`, and import the dashboard (`AGENT_SAVINGS_GRAFANA=none`).
+`prometheus.io/scrape`, and import the dashboards.
 
 ## Settings
 
-`AGENT_SAVINGS_<KEY>` in the environment or the shared `config.env`; `deploy.sh config` prints
-them all. The ones you'll touch:
+Every setting is a flag, and also a key `AGENT_SAVINGS_<KEY>` in the environment or the shared
+`config.env` (to keep it). Precedence: defaults < `--preset` < config/environment < flags.
+`deploy.sh --help` lists every flag with examples; `deploy.sh config [flags]` prints the
+effective values. The ones you'll touch (flag = key in lower case with dashes, e.g.
+`--pod-cpu`, `--load-minutes`, `--price-cpu`; exceptions: `--bench-namespace` for `NS`,
+`--phases` for `RUN_PHASES`, `--wait` for `WAKE_WAIT`, `--port` for `GRAFANA_PORT`,
+`--no-wake`, `--no-opencost`, `--no-grafana`):
 
 | Key | Default | |
 |---|---|---|
@@ -234,7 +254,8 @@ them all. The ones you'll touch:
 | `PRICE_PRESET`, `PRICE_CPU`, `PRICE_MEM`, `PRICE_STORAGE` | `gke-autopilot` | prices |
 | `FLEET`, `DUTY` | `10,50,100,1000,10000`, `0.01,0.05,0.2` | projection grid |
 | `WORKER_POD_SELECTOR` | auto | label selector for worker pods if `status` shows none |
-| `WAKE_PROBE` | `on` | time-to-first-response sweep at the end of `run` |
+| `WAKE_PROBE` | `on` | time-to-first-response sweep at the end of `run` (`--no-wake`) |
+| `RUN_PHASES` | `idle,load,cooldown,wake` | `--phases`: which phases `run` does, in order |
 | `NODE_CPU`, `NODE_MEMORY_GIB`, `NODE_PODS`, `NODE_PACKABLE` | 4, 16, 110, 0.85 | node shape for "nodes needed" |
 | `ASSESS_NAMESPACES`, `ASSESS_SELECTOR`, `ASSESS_WINDOW` | none, none, `7d` | `assess` defaults |
 | `MONITORING_NS`, `PROMETHEUS`, `GRAFANA`, `OPENCOST` | `monitoring`, `install`, `install`, `install` | monitoring stack |

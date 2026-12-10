@@ -143,9 +143,12 @@ http://localhost:8082 and pick **pod-security-inspector**.
 
 ## Options
 
-Everything beyond the basic agent is opt-in. Set options in [`config.env`](config.env), as
-environment variables for one run (`SCAN_MODE=live,scheduled ./deploy.sh up`), or as
-`POD_SECURITY_<OPTION>=value` lines in the shared `agentpocctl` config file. Rerun
+Everything beyond the basic agent is opt-in. Every option is a flag: the option name in lower
+case with dashes (`./deploy.sh up --scan-mode live,scheduled --min-severity HIGH`, or
+`agentpocctl example pod-security up --scan-mode live,scheduled`); `./deploy.sh --help` lists
+them all with their defaults and examples. To keep a setting, put it in [`config.env`](config.env)
+or as `POD_SECURITY_<OPTION>=value` in the shared `agentpocctl` config file; environment
+variables work too. Flags win over all of these. Rerun
 `./deploy.sh up` after a change; it also removes add-ons you turned off.
 
 | Area | Option | Default | What it does |
