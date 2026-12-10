@@ -10,6 +10,9 @@ end-to-end tracing, cert-manager/trust-manager and a local PKI with intermediate
 - [`install.sh`](install.sh) is the engine behind `agentpocctl install`; you can also run it
   directly with the same flags.
 
+**[USE-CASES.md](USE-CASES.md)** lists every use case (platform, Agent Substrate, savings,
+Agent Gateway) with the one command that runs it on its own.
+
 It installs into **the cluster your current kubecontext points at** by default, and checks
 that cluster first. Pass `--create-cluster` to have it run `container cluster create` for you.
 Every component is optional and swappable through flags, a config file or a profile.
