@@ -26,7 +26,8 @@ GLOBAL FLAGS (before the command)
   --config FILE      shared KEY=value file (default: $AGENTPOC_CONFIG, else ./config.env
                      next to agentpocctl if present). install.sh reads the installer keys;
                      examples read their own prefixed keys (e.g. POD_SECURITY_*).
-  --profile NAME     profiles/NAME.env for the installer (minimal, local-dev, full, ...).
+  --profile NAME     profiles/NAME.env for the installer (minimal, local-dev, full,
+                     local-container, datacenter, ...).
                      Precedence: profile < config file < command-line flags
   --context CTX      kubecontext for verify/status/examples (default: current context).
                      install/preflight always use the current context, or --create-cluster.
@@ -34,6 +35,10 @@ GLOBAL FLAGS (before the command)
 COMMANDS
   install [flags]          install everything selected by the config, profile and flags
                            (all install.sh flags work; see: agentpocctl install --help)
+  install --all            every core component: kagent + Agent Substrate, Agent Gateway,
+                           Prometheus + Grafana, local CA (cert-manager + trust-manager).
+                           --cluster-profile local|datacenter (default auto) decides whether
+                           the local Apple container cluster settings are applied
   preflight                check the current cluster and print what is missing
   verify                   prove agents reach models only through Agent Gateway (+ traces,
                            + a PVC/snapshot check of the storage class)
@@ -54,6 +59,9 @@ COMMANDS
 EXAMPLES
   agentpocctl config init && $EDITOR config.env
   agentpocctl --profile local-dev install
+  agentpocctl --profile local-container install       # everything, new cluster on the Mac
+  agentpocctl --profile datacenter install --storage-class fast-ssd
+  agentpocctl install --all --cluster-profile datacenter
   agentpocctl verify
   agentpocctl install --help
   agentpocctl example hello up --model-config agentgateway-model
@@ -195,7 +203,7 @@ cmd_status() {
   [ -n "$ctx" ] || die "no current kubecontext"
   log "Context ${ctx}"
   kubectl --context "$ctx" version 2>/dev/null | sed -n 's/^Server Version: /  server /p' || true
-  for ns in kagent ate-system agentgateway-system llm telemetry cert-manager step-ca; do
+  for ns in kagent ate-system agentgateway-system llm telemetry monitoring cert-manager step-ca; do
     if kubectl --context "$ctx" get ns "$ns" >/dev/null 2>&1; then
       log "${ns}"
       kubectl --context "$ctx" -n "$ns" get pods --no-headers 2>/dev/null \
