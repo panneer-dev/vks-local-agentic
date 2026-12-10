@@ -14,7 +14,7 @@ set -Eeuo pipefail
 # ----------------------------- pinned versions -------------------------------
 # Override any of these through the environment, e.g. KAGENT_VERSION=1.0.2 ./install.sh
 # Checked against upstream docs on 2026-12-05.
-INSTALLER_REV="2026-12-10.2"   # bumped on every change; printed at start and by 'agentpocctl version'
+INSTALLER_REV="2026-12-10.3"   # bumped on every change; printed at start and by 'agentpocctl version'
 : "${KAGENT_VERSION:=1.0.1}"                 # kagent CLI + charts (kagent.dev/docs/kagent/latest/setup/installation)
 : "${NODE_IMAGE:=docker.io/kindest/node:v1.37.0}" # `container cluster` defaults to v1.35.x; kagent 1.0 / Substrate 1.0 need 1.37+
 : "${MIN_CONTAINER_VERSION:=1.7.1}"          # apple/container with the `container cluster` command (renamed from `k8s`)
@@ -895,7 +895,23 @@ create_cluster() {
       fi
       set -- "$@" --cni "$cni_file"
     fi
-    run container cluster create "$@"
+    if $DRY_RUN; then run container cluster create "$@"
+    else
+      # Keep the full output: kubeadm's error is long and terminals cut it off.
+      local create_log="$STATE_DIR/cluster-create.log"
+      if ! container cluster create "$@" 2>&1 | tee "$create_log"; then
+        bad "container cluster create failed; full output: ${create_log}"
+        if grep -qi 'kubeadm init failed' "$create_log"; then
+          warn "kubeadm init failed on the node. Its own error is near the end of ${create_log}"
+          warn "(grep -A40 'kubeadm init failed' ${create_log}). Common causes:"
+          warn " - the node can't pull control-plane images (registry.k8s.io): check the Mac's network/VPN/proxy"
+          $SHARED_IMAGE_STORE && warn " - the shared image store: retry with --no-shared-image-store (SHARED_IMAGE_STORE=false)"
+          warn " - node image vs apple/container: try --node-image with another kindest/node v1.37.x tag"
+        fi
+        warn "clean up before retrying: container cluster delete --name ${CLUSTER_NAME}"
+        die "cluster ${CLUSTER_NAME} was not created"
+      fi
+    fi
   fi
   run container cluster write-config --name "$CLUSTER_NAME" >/dev/null
   if ! $DRY_RUN; then
