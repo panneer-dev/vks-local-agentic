@@ -429,6 +429,23 @@ extraScrapeConfigs: |
     metrics_path: /metrics
     static_configs:
     - targets: ["opencost.${OPENCOST_NS}.svc.cluster.local:9003"]
+  # same job as 'agentpocctl install --monitoring', so upgrading its release keeps it
+  - job_name: agentgateway
+    kubernetes_sd_configs:
+    - role: pod
+      namespaces: {names: [${AGW_NS}]}
+    relabel_configs:
+    - source_labels: [__meta_kubernetes_pod_label_gateway_networking_k8s_io_gateway_name]
+      regex: .+
+      action: keep
+    - source_labels: [__meta_kubernetes_pod_ip]
+      regex: (.+)
+      replacement: \${1}:15020
+      target_label: __address__
+    - source_labels: [__meta_kubernetes_pod_name]
+      target_label: pod
+    - source_labels: [__meta_kubernetes_namespace]
+      target_label: namespace
 EOF
 }
 

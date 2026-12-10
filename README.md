@@ -17,6 +17,15 @@ Every component is optional and swappable through flags, a config file or a prof
 ## Quick start
 
 ```bash
+# Every core component (kagent + Agent Substrate, Agent Gateway, Prometheus + Grafana,
+# cert-manager local CA) on a new Apple container cluster with all local cluster settings
+./agentpocctl --profile local-container install
+# ... or on a datacenter cluster from the current kubecontext (no local cluster tweaks)
+export OPENAI_API_KEY=sk-...
+./agentpocctl --profile datacenter install --storage-class fast-ssd
+# ... or the same with flags, on whatever the current context is (profile auto-detected)
+./agentpocctl install --all
+
 # New Apple container cluster, Ollama on the Mac (Metal GPU), Jaeger tracing, local registry
 ./agentpocctl --profile local-dev install
 
@@ -95,6 +104,44 @@ and flags win over them. Put the action first: `agentpocctl example NAME ACTION 
 - The installer ignores prefixed keys, so one `config.env` covers the platform and every
   example.
 
+## Install everything (`--all`) and cluster profiles
+
+`--all` installs every core component in one run, reusing the same steps as the single flags:
+
+| Component | Same as | Namespace |
+|---|---|---|
+| kagent with Agent Substrate | default (`kagent install`) | `kagent`, `ate-system` |
+| Agent Gateway, the only model path | default | `agentgateway-system` |
+| Prometheus (+ kube-state-metrics, kubelet/cAdvisor, Agent Gateway `:15020/metrics`) and Grafana | `--monitoring` | `monitoring` |
+| Local CA: cert-manager root -> intermediate ClusterIssuers, ClusterTrustBundle, trust-manager Bundle | `--pki cert-manager` | `cert-manager` |
+
+It only switches things on: `--pki step-ca`, `--tracing`, `--llm ...`, `--prometheus URL`,
+`--no-grafana` and every other flag still apply. `--all --skip-kagent` is refused.
+
+`--cluster-profile auto|local|datacenter` (key `CLUSTER_PROFILE`) decides which **cluster
+settings** the installer touches:
+
+| | `local` (Apple container cluster on the Mac) | `datacenter` (managed cluster) |
+|---|---|---|
+| Cluster | `--create-cluster` allowed: node image >= v1.37, Cilium so NetworkPolicy is enforced | never created; `--create-cluster` is refused |
+| Registry | local registry container, `hosts.toml` written onto every node | nothing written onto nodes; `--registry external` only |
+| Storage | Mac `block` provisioner as the default class (`--storage`) | no provisioner; PVCs use `--storage-class` or the cluster default |
+| Local LLM | `--llm host` (Ollama on the Mac) | `--llm host` refused unless `--llm-host-ip`; use `cluster` or `external` |
+| CNI check | warns if Cilium is missing | skipped (your CNI) |
+
+`auto` (default) picks `local` with `--create-cluster` or when the current context is a
+`container cluster`, otherwise `datacenter`. Profiles `local-container` and `datacenter`
+set `ALL=true` plus the matching cluster settings.
+
+Monitoring knobs: `--monitoring-ns`, `--prometheus install|URL` (your own Prometheus; Grafana
+points at it), `--no-grafana`, `--prometheus-retention 7d`, `--prometheus-storage 20Gi`
+(PVC on `--storage-class`), `--resources prometheus=memory-limit=2Gi`, `--scale grafana=N`,
+`--values prometheus=FILE`, `--values monitoring-grafana=FILE`. With `--tracing`, Grafana
+also gets a Jaeger or Tempo datasource. The releases are named `prometheus` and `grafana` in
+`monitoring`, the same as the agent-savings example, so `agentpocctl example agent-savings
+monitoring` upgrades them in place (adding its rules and dashboards, keeping the Agent
+Gateway scrape job; its Grafana values have only the Prometheus datasource).
+
 ## Pluggable components and scaling
 
 | Component | Choices | Knobs |
@@ -108,6 +155,7 @@ and flags win over them. Put the action first: `agentpocctl example NAME ACTION 
 | Substrate | worker pool `kagent-default` | `--scale workerpool=N`, `--values kagent=FILE` |
 | Tracing | `--tracing-backend jaeger\|tempo\|otlp` (`--otlp-endpoint` for your own collector or SaaS) | `--scale collector=N`, `--resources collector=...`, `--collector-config FILE`, `--values tempo=FILE`, `--values grafana=FILE` |
 | Certificates | `--cert-manager`, `--trust-manager`, `--pki cert-manager\|step-ca` | `--values cert-manager=FILE`, `trust-manager=`, `step-ca=` |
+| Monitoring | `--monitoring` (in `--all`), `--prometheus install\|URL`, `--no-grafana` | `--prometheus-retention`, `--prometheus-storage SIZE`, `--resources prometheus=memory-limit=...`, `--scale grafana=N`, `--values prometheus=FILE`, `--values monitoring-grafana=FILE` |
 | Anything else | `--addon PATH` (repeatable): `*.yaml` applied, `*.sh` run, directories in name order | see [addons/README.md](addons/README.md) |
 | Storage | Managed cluster: `--storage-class NAME`. Mac: `--storage block\|file\|block,file\|none` | `--scale nfs-controller=N`, `--values csi-nfs=FILE`, `--nfs-server/--nfs-share`, `--no-default-storage-class` |
 | GitOps / review | `--render-dir DIR` writes every generated manifest, numbered | |
@@ -117,6 +165,8 @@ and flags win over them. Put the action first: `agentpocctl example NAME ACTION 
   - `minimal`: hosted model only.
   - `local-dev`: new cluster, Ollama on the Mac, Jaeger.
   - `full`: 2 workers, Tempo + Grafana, PKI, scaled gateway and pool, HPA add-on.
+  - `local-container`: `--all` on a new Apple container cluster with every local cluster setting.
+  - `datacenter`: `--all` on the current (managed) cluster, no local cluster tweaks.
   - Add your own `profiles/NAME.env`.
 - **Every key.** [`config.example.env`](config.example.env) documents them; a key has the
   same name as its variable in `install.sh`.
@@ -253,6 +303,8 @@ class name. Its limits:
 
 | Area | Flag | What it does |
 |---|---|---|
+| Everything | `--all` | kagent + Substrate, Agent Gateway, Prometheus + Grafana, cert-manager local CA. |
+| | `--cluster-profile auto\|local\|datacenter` | Apply the local Apple container cluster settings, or none of them on a datacenter cluster. |
 | Cluster | *(default)* | Use the current kubecontext as is. Preflight reports what is missing. |
 | | `--create-cluster` | `container cluster create` (`--name`, `--node-image`, `--cpus`, `--memory`, `--workers N`, `--worker-cpus`, `--worker-memory`). |
 | | `--cni auto\|cilium\|kindnet` | `auto` = Cilium when egress lockdown is on, so NetworkPolicy is enforced. |
@@ -270,6 +322,7 @@ class name. Its limits:
 | | `--anthropic-auth secret\|wif\|file` | How the gateway authenticates to Claude. `wif`: no static key; `claude-key-broker` trades its service-account JWT for short-lived Claude tokens. `file`: broker reads the key from `--anthropic-key-volume` (Vault/OpenBao via Secrets Store CSI). See *Claude credentials*. |
 | | `--egress-lockdown on\|off` | `on` (default): NetworkPolicies so kagent and Substrate pods can't reach Ollama or the internet directly. |
 | Tracing | `--tracing`, `--tracing-backend jaeger\|tempo\|otlp` | OTel Collector + backend; kagent runtimes (sandboxes included) and Agent Gateway export spans. |
+| Monitoring | `--monitoring` | Prometheus + kube-state-metrics + Grafana in `monitoring` (see *Install everything*). |
 | Certs | `--cert-manager`, `--trust-manager` | Install cert-manager (and trust-manager). |
 | PKI | `--pki cert-manager\|step-ca` | Local PKI with intermediate CAs (see below). |
 | Overrides | `--config`, `--profile`, `--values`, `--scale`, `--resources`, `--addon`, `--render-dir` | See *Pluggable components and scaling*. |

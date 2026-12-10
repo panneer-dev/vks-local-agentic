@@ -14,7 +14,7 @@ set -Eeuo pipefail
 # ----------------------------- pinned versions -------------------------------
 # Override any of these through the environment, e.g. KAGENT_VERSION=1.0.2 ./install.sh
 # Checked against upstream docs on 2026-12-05.
-INSTALLER_REV="2026-12-07.7"   # bumped on every change; printed at start and by 'agentpocctl version'
+INSTALLER_REV="2026-12-10.1"   # bumped on every change; printed at start and by 'agentpocctl version'
 : "${KAGENT_VERSION:=1.0.1}"                 # kagent CLI + charts (kagent.dev/docs/kagent/latest/setup/installation)
 : "${NODE_IMAGE:=docker.io/kindest/node:v1.37.0}" # `container cluster` defaults to v1.35.x; kagent 1.0 / Substrate 1.0 need 1.37+
 : "${MIN_CONTAINER_VERSION:=1.7.1}"          # apple/container with the `container cluster` command (renamed from `k8s`)
@@ -32,12 +32,15 @@ INSTALLER_REV="2026-12-07.7"   # bumped on every change; printed at start and by
 : "${JAEGER_IMAGE:=jaegertracing/jaeger:latest}"   # Jaeger v2 (OTel-collector based), multi-arch
 : "${TEMPO_CHART_VERSION:=1.24.4}"           # grafana/tempo (agentgateway's OTel stack guide)
 : "${GRAFANA_CHART_VERSION:=}"               # grafana/grafana; empty = latest
+: "${PROMETHEUS_CHART_VERSION:=}"            # prometheus-community/prometheus (--monitoring); empty = latest
 : "${HOSTPATH_CSI_VERSION:=v1.19.0}"         # kubernetes-csi/csi-driver-host-path (deploy/kubernetes-latest): Mac block storage
 : "${SNAPSHOTTER_VERSION:=v8.7.0}"           # kubernetes-csi/external-snapshotter: VolumeSnapshot CRDs + snapshot-controller
 : "${CSI_NFS_CHART_VERSION:=4.13.6}"         # kubernetes-csi/csi-driver-nfs chart: Mac file storage (NFS from macOS)
 
 # ----------------------------- defaults --------------------------------------
 CMD="install"
+ALL=false                  # --all: every core component (kagent + Substrate, Agent Gateway, monitoring, local CA)
+CLUSTER_PROFILE="auto"     # auto | local | datacenter: which cluster settings apply (see resolve_cluster_profile)
 CREATE_CLUSTER=false
 CLUSTER_NAME="kagent"
 WORKERS=0                  # 0 = single node that also runs workloads
@@ -123,6 +126,17 @@ VALUES_CSI_NFS=""
 CERT_MANAGER=false
 TRUST_MANAGER=false
 PKI="none"                 # none | cert-manager | step-ca
+# Monitoring (--monitoring): Prometheus + kube-state-metrics + Grafana
+MONITORING=false
+MONITORING_NS="monitoring"
+PROMETHEUS="install"       # install | in-cluster URL of a Prometheus you already run (Grafana points at it)
+GRAFANA="install"          # install | none
+PROMETHEUS_RETENTION="7d"
+PROMETHEUS_STORAGE_SIZE="" # empty = no PVC (data lost on restart); e.g. 20Gi uses STORAGE_CLASS / cluster default
+PROMETHEUS_MEMORY_LIMIT="1536Mi"
+GRAFANA_REPLICAS=1
+VALUES_PROMETHEUS=""
+VALUES_MONITORING_GRAFANA=""
 FORCE=false
 ASSUME_YES=false
 DRY_RUN=false
@@ -147,16 +161,19 @@ STORAGE_CLASS STORAGE STORAGE_DEFAULT BLOCK_CLASS FILE_CLASS NFS_SERVER NFS_SHAR
 NFS_CONTROLLER_REPLICAS VALUES_CSI_NFS HOSTPATH_CSI_VERSION SNAPSHOTTER_VERSION CSI_NFS_CHART_VERSION
 GATEWAY_BACKEND_FILE EXTRA_PROVIDERS ANTHROPIC_MODEL OPENAI_MODEL ANTHROPIC_AUTH ANTHROPIC_KEY_VOLUME BROKER_IMAGE BROKER_REPLICAS
 ANTHROPIC_FEDERATION_RULE_ID ANTHROPIC_ORGANIZATION_ID ANTHROPIC_SERVICE_ACCOUNT_ID ANTHROPIC_WORKSPACE_ID EGRESS_LOCKDOWN LOCKDOWN_NAMESPACES TRACING TRACING_BACKEND OTLP_ENDPOINT COLLECTOR_CONFIG_FILE
-CERT_MANAGER TRUST_MANAGER PKI ADDONS RENDER_DIR
+CERT_MANAGER TRUST_MANAGER PKI ADDONS RENDER_DIR ALL CLUSTER_PROFILE
+MONITORING MONITORING_NS PROMETHEUS GRAFANA PROMETHEUS_RETENTION PROMETHEUS_STORAGE_SIZE PROMETHEUS_MEMORY_LIMIT
+GRAFANA_REPLICAS VALUES_PROMETHEUS VALUES_MONITORING_GRAFANA PROMETHEUS_CHART_VERSION
 WORKERPOOL_REPLICAS GATEWAY_REPLICAS COLLECTOR_REPLICAS OLLAMA_REPLICAS OLLAMA_CPU OLLAMA_MEMORY
 OLLAMA_CPU_LIMIT OLLAMA_MEMORY_LIMIT COLLECTOR_CPU COLLECTOR_MEMORY COLLECTOR_MEMORY_LIMIT JAEGER_MEMORY_LIMIT
 VALUES_KAGENT VALUES_AGENTGATEWAY VALUES_CERT_MANAGER VALUES_TRUST_MANAGER VALUES_STEP_CA VALUES_CILIUM
 VALUES_TEMPO VALUES_GRAFANA
 AGW_VERSION GWAPI_VERSION CERT_MANAGER_VERSION TRUST_MANAGER_VERSION CILIUM_VERSION OLLAMA_IMAGE
 SUBSTRATE_WORKER_IMAGE OTEL_COLLECTOR_IMAGE JAEGER_IMAGE TEMPO_CHART_VERSION GRAFANA_CHART_VERSION MIN_CONTAINER_VERSION"
-BOOL_KEYS="CREATE_CLUSTER SHARED_IMAGE_STORE INSTALL_KAGENT TRACING CERT_MANAGER TRUST_MANAGER STORAGE_DEFAULT"
+BOOL_KEYS="CREATE_CLUSTER SHARED_IMAGE_STORE INSTALL_KAGENT TRACING CERT_MANAGER TRUST_MANAGER STORAGE_DEFAULT ALL MONITORING"
 PATH_KEYS="CNI_MANIFEST GATEWAY_BACKEND_FILE COLLECTOR_CONFIG_FILE RENDER_DIR VALUES_KAGENT VALUES_AGENTGATEWAY
-VALUES_CERT_MANAGER VALUES_TRUST_MANAGER VALUES_STEP_CA VALUES_CILIUM VALUES_TEMPO VALUES_GRAFANA VALUES_CSI_NFS"
+VALUES_CERT_MANAGER VALUES_TRUST_MANAGER VALUES_STEP_CA VALUES_CILIUM VALUES_TEMPO VALUES_GRAFANA VALUES_CSI_NFS
+VALUES_PROMETHEUS VALUES_MONITORING_GRAFANA"
 
 # ----------------------------- output helpers --------------------------------
 if [ -t 1 ]; then C_B=$'\033[1m'; C_G=$'\033[32m'; C_Y=$'\033[33m'; C_R=$'\033[31m'; C_0=$'\033[0m'
@@ -223,6 +240,24 @@ COMMANDS
                    also checks the storage class (PVC write/read, snapshot for block)
   verify-storage   only the storage check
   models           list suggested Ollama models for --llm-model
+
+EVERYTHING
+  --all                    install every core component: kagent with Agent Substrate, Agent
+                           Gateway, monitoring (Prometheus + Grafana) and a local CA
+                           (cert-manager root -> intermediate CA + trust-manager). Same as
+                           --monitoring --pki cert-manager on top of the defaults. Other flags
+                           still apply (e.g. --pki step-ca, --tracing, --llm host)
+  --cluster-profile P      auto (default) | local | datacenter: which cluster settings apply
+                           local      = Apple container cluster on the Mac: local registry
+                                        wired into the nodes, Mac storage (block, default
+                                        class), Cilium CNI + node image >= v1.37 when
+                                        creating, LLM on the Mac reachable
+                           datacenter = a managed cluster: none of the above is touched; no
+                                        cluster creation, no node registry config, no storage
+                                        provisioner (use --storage-class), external registry only
+                           auto       = local with --create-cluster or when the current context
+                                        is a `container cluster`, otherwise datacenter
+                           (profiles: --profile local-container | datacenter set this and --all)
 
 CONFIG
   --config FILE            KEY=value settings (see config.example.env); repeatable, later
@@ -319,6 +354,17 @@ GATEWAY / CERTS / PKI
                                           ClusterTrustBundle + trust-manager Bundle
                            step-ca      = smallstep step-ca in the cluster (needs `step`)
 
+MONITORING
+  --monitoring             Prometheus (+ kube-state-metrics, kubelet/cAdvisor, Agent Gateway
+                           proxy metrics on :15020, pods annotated prometheus.io/scrape) and
+                           Grafana with a Prometheus datasource (+ Jaeger/Tempo with --tracing)
+                           in namespace monitoring
+  --monitoring-ns NS       namespace (default: monitoring)
+  --prometheus install|URL install (default) or the in-cluster URL of your own Prometheus
+  --no-grafana             skip Grafana (import into your own)
+  --prometheus-retention D default 7d
+  --prometheus-storage SIZE  keep Prometheus data on a PVC of SIZE (STORAGE_CLASS / default class)
+
 TRACING
   --tracing                OpenTelemetry Collector + trace backend in namespace telemetry.
                            kagent agents (including Substrate sandbox runtimes) and Agent
@@ -330,11 +376,14 @@ TRACING
 
 SCALE AND OVERRIDES
   --values COMP=FILE       extra Helm values for: kagent, agentgateway, cert-manager,
-                           trust-manager, step-ca, cilium, tempo, grafana, csi-nfs (repeatable)
+                           trust-manager, step-ca, cilium, tempo, grafana (Tempo's), csi-nfs,
+                           prometheus, monitoring-grafana (repeatable)
   --scale COMP=N           workerpool (Substrate sandbox workers), gateway, collector,
-                           ollama (--llm cluster StatefulSet), nfs-controller (--storage file)
+                           ollama (--llm cluster StatefulSet), nfs-controller (--storage file),
+                           grafana (--monitoring)
   --resources COMP=K=V,..  ollama: cpu, memory, cpu-limit, memory-limit
                            collector: cpu, memory, memory-limit;  jaeger: memory-limit
+                           prometheus: memory-limit
   --addon PATH             after install, apply PATH (*.yaml) or run it (*.sh); a
                            directory applies/runs its files in order (repeatable)
   --render-dir DIR         also write every generated manifest to DIR
@@ -345,6 +394,13 @@ MISC
   -h, --help
 
 EXAMPLES
+  # Every core component on a new Apple container cluster, with all local cluster settings
+  ./install.sh --all --create-cluster --llm host
+
+  # Every core component on a datacenter cluster (current kubecontext), managed storage
+  export OPENAI_API_KEY=sk-...
+  ./install.sh --all --cluster-profile datacenter --storage-class fast-ssd
+
   # New Apple container cluster, kagent + Substrate, Ollama on the Mac via Agent Gateway
   ./install.sh --create-cluster --llm host --llm-model qwen3:8b --tracing
 
@@ -426,6 +482,14 @@ parse_args() {
   while [ $# -gt 0 ]; do
     case "$1" in
       --config|--profile) shift;;
+      --all) ALL=true;;
+      --cluster-profile) CLUSTER_PROFILE="$2"; shift;;
+      --monitoring) MONITORING=true;;
+      --monitoring-ns) MONITORING=true; MONITORING_NS="$2"; shift;;
+      --prometheus) MONITORING=true; PROMETHEUS="$2"; shift;;
+      --no-grafana) GRAFANA=none;;
+      --prometheus-retention) PROMETHEUS_RETENTION="$2"; shift;;
+      --prometheus-storage) PROMETHEUS_STORAGE_SIZE="$2"; shift;;
       --create-cluster) CREATE_CLUSTER=true;;
       --name) CLUSTER_NAME="$2"; shift;;
       --workers) WORKERS="$2"; shift;;
@@ -463,6 +527,7 @@ parse_args() {
           cert-manager) VALUES_CERT_MANAGER="$v";; trust-manager) VALUES_TRUST_MANAGER="$v";;
           step-ca) VALUES_STEP_CA="$v";; cilium) VALUES_CILIUM="$v";;
           tempo) VALUES_TEMPO="$v";; grafana) VALUES_GRAFANA="$v";; csi-nfs) VALUES_CSI_NFS="$v";;
+          prometheus) VALUES_PROMETHEUS="$v";; monitoring-grafana) VALUES_MONITORING_GRAFANA="$v";;
           *) die "--values: unknown component '$c'";;
         esac; shift;;
       --scale)
@@ -471,8 +536,8 @@ parse_args() {
         case "$c" in
           workerpool) WORKERPOOL_REPLICAS="$v";; gateway) GATEWAY_REPLICAS="$v";;
           collector) COLLECTOR_REPLICAS="$v";; ollama) OLLAMA_REPLICAS="$v";;
-          nfs-controller) NFS_CONTROLLER_REPLICAS="$v";;
-          *) die "--scale: unknown component '$c' (workerpool, gateway, collector, ollama, nfs-controller)";;
+          nfs-controller) NFS_CONTROLLER_REPLICAS="$v";; grafana) GRAFANA_REPLICAS="$v";;
+          *) die "--scale: unknown component '$c' (workerpool, gateway, collector, ollama, nfs-controller, grafana)";;
         esac; shift;;
       --resources)
         read -r c v <<< "$(set_kv --resources "$2")"
@@ -484,6 +549,7 @@ parse_args() {
             ollama:cpu-limit) OLLAMA_CPU_LIMIT="$val";; ollama:memory-limit) OLLAMA_MEMORY_LIMIT="$val";;
             collector:cpu) COLLECTOR_CPU="$val";; collector:memory) COLLECTOR_MEMORY="$val";;
             collector:memory-limit) COLLECTOR_MEMORY_LIMIT="$val";; jaeger:memory-limit) JAEGER_MEMORY_LIMIT="$val";;
+            prometheus:memory-limit) PROMETHEUS_MEMORY_LIMIT="$val";;
             *) die "--resources: unknown setting ${c}:${k}";;
           esac
         done; shift;;
@@ -519,6 +585,15 @@ parse_args() {
   done
 
   case "$CNI" in auto|cilium|kindnet) ;; *) die "--cni must be auto|cilium|kindnet";; esac
+  case "$CLUSTER_PROFILE" in auto|local|datacenter) ;; *) die "--cluster-profile must be auto|local|datacenter";; esac
+  case "$PROMETHEUS" in install|http://*|https://*) ;; *) die "--prometheus must be install or an http(s) URL";; esac
+  case "$GRAFANA" in install|none) ;; *) die "GRAFANA must be install or none";; esac
+  if $ALL; then
+    # Every core component. Only switches things on; explicit choices (e.g. --pki step-ca) stay.
+    $INSTALL_KAGENT || die "--all installs kagent with Agent Substrate; drop --skip-kagent (or drop --all)"
+    MONITORING=true
+    [ "$PKI" = "none" ] && PKI="cert-manager"
+  fi
   case "$LLM" in none|host|cluster|external) ;; *) die "--llm must be none|host|cluster|external";; esac
   if [ "$LLM" = "external" ] && [ -z "$LLM_URL" ]; then die "--llm external needs --llm-url"; fi
   case "$REGISTRY_MODE" in local|external|none) ;; *) die "--registry must be local|external|none";; esac
@@ -655,7 +730,7 @@ script_images() {
 # Images running (or configured) in the namespaces this script manages.
 cluster_images() {
   local ns
-  for ns in kube-system "$KAGENT_NS" ate-system podcertificate-controller-system "$AGW_NS" "$LLM_NS" cert-manager step-ca "$TEL_NS"; do
+  for ns in kube-system "$KAGENT_NS" ate-system podcertificate-controller-system "$AGW_NS" "$LLM_NS" cert-manager step-ca "$TEL_NS" "$MONITORING_NS"; do
     kubectl get pods -n "$ns" -o jsonpath='{range .items[*]}{range .spec.initContainers[*]}{.image}{"\n"}{end}{range .spec.containers[*]}{.image}{"\n"}{end}{end}' 2>/dev/null || true
   done
   kubectl get pods -A -l app.kubernetes.io/part-of=csi-driver-host-path \
@@ -1677,10 +1752,126 @@ EOF
     done
     ok "Cilium: kagent pods may reach the API server (toEntities kube-apiserver)"
   fi
-  if ! $DRY_RUN && ! kubectl -n kube-system get ds cilium >/dev/null 2>&1; then
+  if [ "$CLUSTER_PROFILE" = local ] && ! $DRY_RUN && ! kubectl -n kube-system get ds cilium >/dev/null 2>&1; then
     warn "no Cilium found: the bundled kindnet may not enforce NetworkPolicy. './install.sh verify' shows"
     warn "whether direct paths are really blocked; if not, recreate the cluster with --cni cilium"
   fi
+}
+
+# ----------------------------- cluster profile -------------------------------
+# local:      the Apple container cluster on this Mac. The installer owns the cluster's
+#             settings: node image >= v1.37 and Cilium when creating, the local registry
+#             wired into every node, Mac storage (block, default class), the Mac's
+#             container-network address for Ollama, and a check that NetworkPolicy is enforced.
+# datacenter: a managed cluster. None of those node/cluster tweaks are made: no cluster
+#             creation, no DaemonSet writing containerd config on nodes, no storage
+#             provisioner (PVCs use --storage-class or the default class), no Mac LLM.
+resolve_cluster_profile() {
+  local why="--cluster-profile ${CLUSTER_PROFILE}"
+  if [ "$CLUSTER_PROFILE" = auto ]; then
+    if $CREATE_CLUSTER; then CLUSTER_PROFILE=local; why="--create-cluster"
+    elif ! have kubectl && have container; then CLUSTER_PROFILE=local; why="Apple container CLI present, no kubectl yet"
+    elif is_apple_cluster; then CLUSTER_PROFILE=local; why="current context is an Apple container cluster"
+    else CLUSTER_PROFILE=datacenter; why="current context is not an Apple container cluster"; fi
+  fi
+  if [ "$CLUSTER_PROFILE" = datacenter ]; then
+    $CREATE_CLUSTER && die "--create-cluster makes an Apple container cluster on this Mac; drop it, or use --cluster-profile local"
+    if [ "$REGISTRY_MODE" = local ]; then
+      REGISTRY_MODE=none; REGISTRY=false   # never write containerd config onto datacenter nodes
+    fi
+    [ "$STORAGE" = auto ] && STORAGE=none
+    if [ "$LLM" = host ] && [ -z "$LLM_HOST_IP" ]; then
+      die "--llm host is Ollama on this Mac, which a datacenter cluster can't reach; use --llm external --llm-url URL, --llm cluster, or set --llm-host-ip"
+    fi
+  fi
+  log "Cluster profile: ${CLUSTER_PROFILE} (${why})"
+  if [ "$CLUSTER_PROFILE" = local ]; then
+    ok "local cluster settings: registry ${REGISTRY_MODE}, storage ${STORAGE}$($CREATE_CLUSTER && echo ", node image ${NODE_IMAGE}, CNI ${CNI}")"
+  else
+    ok "datacenter: no cluster creation, node registry config or storage provisioner; registry ${REGISTRY_MODE}, StorageClass ${STORAGE_CLASS:-<cluster default>}"
+  fi
+}
+
+# ----------------------------- monitoring ------------------------------------
+# prometheus-community/prometheus (server + kube-state-metrics; kubelet/cAdvisor and
+# annotated pods come from the chart's default jobs) plus grafana/grafana with the
+# datasources provisioned. Same namespace and release names as the agent-savings example,
+# so `agentpocctl example agent-savings monitoring` upgrades these releases in place.
+prometheus_url() {
+  if [ "$PROMETHEUS" = install ]; then echo "http://prometheus-server.${MONITORING_NS}.svc.cluster.local"; else echo "$PROMETHEUS"; fi
+}
+
+install_monitoring() {
+  log "Monitoring: Prometheus + Grafana (namespace ${MONITORING_NS})"
+  local pv="$STATE_DIR/prometheus-values.yaml" gv="$STATE_DIR/monitoring-grafana-values.yaml" pvc
+  mkdir -p "$STATE_DIR"
+  if [ "$PROMETHEUS" = install ]; then
+    if [ -n "$PROMETHEUS_STORAGE_SIZE" ]; then
+      pvc="{enabled: true, size: ${PROMETHEUS_STORAGE_SIZE}${STORAGE_CLASS:+, storageClass: ${STORAGE_CLASS}}}"
+    else
+      pvc="{enabled: false}"
+    fi
+    cat > "$pv" <<EOF
+alertmanager: {enabled: false}
+prometheus-pushgateway: {enabled: false}
+prometheus-node-exporter: {enabled: false}     # kubelet/cAdvisor + kube-state-metrics cover pods and nodes
+kube-state-metrics:
+  enabled: true
+  resources: {requests: {cpu: 10m, memory: 64Mi}, limits: {memory: 256Mi}}
+server:
+  retention: ${PROMETHEUS_RETENTION}
+  persistentVolume: ${pvc}
+  global: {scrape_interval: 15s, evaluation_interval: 30s}
+  resources: {requests: {cpu: 100m, memory: 512Mi}, limits: {memory: ${PROMETHEUS_MEMORY_LIMIT}}}
+# Agent Gateway proxy metrics (requests, tokens, latency per route/model) on :15020/metrics
+extraScrapeConfigs: |
+  - job_name: agentgateway
+    kubernetes_sd_configs:
+    - role: pod
+      namespaces: {names: [${AGW_NS}]}
+    relabel_configs:
+    - source_labels: [__meta_kubernetes_pod_label_gateway_networking_k8s_io_gateway_name]
+      regex: .+
+      action: keep
+    - source_labels: [__meta_kubernetes_pod_ip]
+      regex: (.+)
+      replacement: \${1}:15020
+      target_label: __address__
+    - source_labels: [__meta_kubernetes_pod_name]
+      target_label: pod
+    - source_labels: [__meta_kubernetes_namespace]
+      target_label: namespace
+EOF
+    run helm repo add prometheus-community https://prometheus-community.github.io/helm-charts >/dev/null 2>&1 || true
+    run helm repo update prometheus-community >/dev/null
+    helm_up "$VALUES_PROMETHEUS" prometheus prometheus-community/prometheus -n "$MONITORING_NS" --create-namespace \
+      ${PROMETHEUS_CHART_VERSION:+--version "$PROMETHEUS_CHART_VERSION"} -f "$pv" --wait --timeout 10m
+    ok "Prometheus: $(prometheus_url)"
+  else
+    ok "using your Prometheus at ${PROMETHEUS}"
+  fi
+  [ "$GRAFANA" = install ] || { ok "Grafana skipped (--no-grafana): add $(prometheus_url) as a datasource in yours"; return 0; }
+  {
+    cat <<EOF
+replicas: ${GRAFANA_REPLICAS}
+persistence: {enabled: false}
+resources: {requests: {cpu: 50m, memory: 128Mi}, limits: {memory: 512Mi}}
+datasources:
+  datasources.yaml:
+    apiVersion: 1
+    datasources:
+    - {name: Prometheus, uid: prometheus, type: prometheus, access: proxy, isDefault: true, url: "$(prometheus_url)"}
+EOF
+    if $TRACING; then case "$TRACING_BACKEND" in
+      jaeger) echo "    - {name: Jaeger, uid: jaeger, type: jaeger, access: proxy, url: \"http://jaeger.${TEL_NS}.svc.cluster.local:16686\"}";;
+      tempo)  echo "    - {name: Tempo, uid: tempo, type: tempo, access: proxy, url: \"http://tempo.${TEL_NS}.svc.cluster.local:3100\"}";;
+    esac; fi
+  } > "$gv"
+  run helm repo add grafana https://grafana.github.io/helm-charts >/dev/null 2>&1 || true
+  run helm repo update grafana >/dev/null
+  helm_up "$VALUES_MONITORING_GRAFANA" grafana grafana/grafana -n "$MONITORING_NS" --create-namespace \
+    ${GRAFANA_CHART_VERSION:+--version "$GRAFANA_CHART_VERSION"} -f "$gv" --wait --timeout 10m
+  ok "Grafana (admin password: kubectl -n ${MONITORING_NS} get secret grafana -o jsonpath='{.data.admin-password}' | base64 -d)"
 }
 
 # ----------------------------- cert-manager / PKI ----------------------------
@@ -2342,7 +2533,7 @@ storage_has() { case ",$STORAGE," in *",$1,"*) return 0;; *) return 1;; esac; }
 
 resolve_storage() {
   local apple=false
-  if $CREATE_CLUSTER || is_apple_cluster; then apple=true; fi
+  [ "$CLUSTER_PROFILE" = local ] && apple=true
   if [ "$STORAGE" = "auto" ]; then
     if $apple; then STORAGE="block"; else STORAGE="none"; fi
   elif [ "$STORAGE" != "none" ] && ! $apple; then
@@ -2717,6 +2908,11 @@ EOF
   [ "$EGRESS_LOCKDOWN" = "on" ] && $INSTALL_KAGENT && echo "  Egress:         ${LOCKDOWN_NAMESPACES:-$KAGENT_NS} pods (NetworkPolicy) and sandboxed agents (Substrate egress) reach models only through Agent Gateway (agentpocctl verify)"
   [ "$PKI" = "cert-manager" ] && echo "  PKI:            ClusterIssuer local-intermediate-ca (leafs), local-root-ca (new intermediates)"
   [ "$PKI" = "step-ca" ] && echo "  PKI:            step-ca in namespace step-ca"
+  if $MONITORING; then
+    [ "$PROMETHEUS" = install ] && echo "  Prometheus:     kubectl -n ${MONITORING_NS} port-forward svc/prometheus-server 9090:80   ->  http://localhost:9090"
+    [ "$GRAFANA" = install ] && echo "  Grafana:        kubectl -n ${MONITORING_NS} port-forward svc/grafana 3001:80   ->  http://localhost:3001 (user admin)"
+  fi
+  echo "  Cluster:        profile ${CLUSTER_PROFILE}"
   $INSTALL_KAGENT || return 0
   cat <<EOF
 
@@ -2739,6 +2935,7 @@ main() {
     wif-info) wif_info; return;;
   esac
 
+  resolve_cluster_profile
   check_host
   if $CREATE_CLUSTER; then create_cluster
   else log "Using the current kubecontext: $(kubectl config current-context 2>/dev/null || echo '<none>')"; fi
@@ -2758,6 +2955,7 @@ main() {
   $CERT_MANAGER && install_cert_manager
   case "$PKI" in cert-manager) install_pki_cert_manager;; step-ca) install_pki_step_ca;; esac
   if $TRACING; then install_tracing; fi
+  if $MONITORING; then install_monitoring; fi
   case "$LLM" in
     host) install_llm_host; verify_llm;;
     cluster) install_llm_cluster; verify_llm;;
