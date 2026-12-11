@@ -14,7 +14,7 @@ set -Eeuo pipefail
 # ----------------------------- pinned versions -------------------------------
 # Override any of these through the environment, e.g. KAGENT_VERSION=1.0.2 ./install.sh
 # Checked against upstream docs on 2026-12-05.
-INSTALLER_REV="2026-12-11.3"   # bumped on every change; printed at start and by 'agentpocctl version'
+INSTALLER_REV="2026-12-11.4"   # bumped on every change; printed at start and by 'agentpocctl version'
 : "${KAGENT_VERSION:=1.0.1}"                 # kagent CLI + charts (kagent.dev/docs/kagent/latest/setup/installation)
 : "${NODE_IMAGE:=docker.io/kindest/node:v1.37.0}" # `container cluster` defaults to v1.35.x; kagent 1.0 / Substrate 1.0 need 1.37+
 : "${MIN_CONTAINER_VERSION:=1.7.1}"          # apple/container with the `container cluster` command (renamed from `k8s`)
@@ -1011,7 +1011,7 @@ if ! grep -q "PodCertificateRequest" "$f"; then
   else
     printf "featureGates:\n  PodCertificateRequest: true\n  ClusterTrustBundleProjection: true\n" >> "$f"
   fi
-  systemctl restart kubelet
+  systemctl --no-block restart kubelet
 fi'
   if $DRY_RUN; then
     echo "  [dry-run] container exec ${CLUSTER_NAME} sh -c <add --feature-gates=${CERT_GATES} and --runtime-config=${CERT_RUNTIME_CONFIG} to the static pod manifests>"
@@ -1023,19 +1023,37 @@ fi'
   local nodes
   nodes=$(kubectl get nodes -o jsonpath='{.items[*].metadata.name}' 2>/dev/null || true)
   [ -n "$nodes" ] || nodes="$CLUSTER_NAME"
+  echo "  · editing the control-plane manifests on ${CLUSTER_NAME} (the API server restarts)"
   container exec "$CLUSTER_NAME" sh -c "$cp_script" >/dev/null || die "could not edit the control-plane manifests on ${CLUSTER_NAME}"
   for node in $nodes; do
+    echo "  · kubelet feature gates on ${node}"
     container exec "$node" sh -c "$kl_script" >/dev/null || warn "could not set the kubelet feature gates on ${node}"
   done
-  # The API server restarts with the new flags; wait until it serves the v1beta1 APIs.
-  local i
+  # Wait inside the node first (no tunnel, no VPN), then through kubectl. Every kubectl call
+  # has a request timeout: a connection cut by the API server restart must not hang the run.
+  local i in_node=""
+  echo "  · waiting for the API server to come back inside ${CLUSTER_NAME}"
   for i in $(seq 1 60); do
-    if kubectl api-resources --api-group=certificates.k8s.io -o name 2>/dev/null | grep -q '^podcertificaterequests'; then break; fi
+    in_node=$(container exec "$CLUSTER_NAME" sh -c 'kubectl --kubeconfig /etc/kubernetes/admin.conf --request-timeout=5s api-resources --api-group=certificates.k8s.io -o name 2>/dev/null' 2>/dev/null || true)
+    case "$in_node" in *podcertificaterequests*) break;; esac
     sleep 5
   done
-  kubectl api-resources --api-group=certificates.k8s.io -o name 2>/dev/null | grep -q '^podcertificaterequests' \
-    || die "the API server didn't come back with podcertificaterequests after enabling the gates (container exec ${CLUSTER_NAME} crictl ps -a)"
-  kubectl wait --for=condition=Ready nodes --all --timeout=3m >/dev/null || true
+  case "$in_node" in *podcertificaterequests*) ;;
+    *) die "the API server didn't come back with podcertificaterequests after enabling the gates. Check: container exec ${CLUSTER_NAME} crictl ps -a | grep kube-apiserver; container exec ${CLUSTER_NAME} sh -c 'crictl logs \$(crictl ps -a --name kube-apiserver -q | head -1) 2>&1 | tail -20'";;
+  esac
+  ok "API server is back with certificates.k8s.io/v1beta1 (checked inside ${CLUSTER_NAME})"
+  if ! kubectl --request-timeout=10s api-resources --api-group=certificates.k8s.io -o name 2>/dev/null | grep -q '^podcertificaterequests'; then
+    if tunnel_running; then
+      warn "kubectl can't reach the API server through the tunnel after the restart; restarting the tunnel"
+      kill "$(cat "$TUNNEL_PID_FILE")" 2>/dev/null || true; rm -f "$TUNNEL_PID_FILE"; sleep 1
+      api_tunnel_start
+    fi
+    for i in $(seq 1 12); do
+      kubectl --request-timeout=10s api-resources --api-group=certificates.k8s.io -o name 2>/dev/null | grep -q '^podcertificaterequests' && break
+      sleep 5
+    done
+  fi
+  kubectl --request-timeout=30s wait --for=condition=Ready nodes --all --timeout=3m >/dev/null || true
   ok "pod certificates and ClusterTrustBundles served (certificates.k8s.io/v1beta1); kubelets have the projection gates"
 }
 

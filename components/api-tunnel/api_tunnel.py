@@ -19,7 +19,10 @@ import threading
 # Inside the node: socat if it is there, else bash's /dev/tcp.
 RELAY = (
     'if command -v socat >/dev/null 2>&1; then exec socat STDIO TCP:{host}:{port}; fi; '
-    'exec bash -c \'exec 3<>/dev/tcp/{host}/{port}; cat <&3 & cat >&3; kill $! 2>/dev/null\''
+    # Foreground copies API server -> us, so when the API server closes (e.g. it restarts)
+    # the relay exits and the client sees EOF instead of hanging on a dead connection.
+    # (`<&0` is explicit because a background job in a non-interactive shell gets /dev/null.)
+    'exec bash -c \'exec 3<>/dev/tcp/{host}/{port} || exit 1; cat <&0 >&3 & w=$!; cat <&3; kill $w 2>/dev/null\''
 )
 
 
@@ -51,10 +54,13 @@ def handle(conn, node, host, port, container):
         proc.stdin.flush()
 
     def close_proc_in():
+        # The client closed: end the relay too (HTTP clients don't half-close), so no
+        # `container exec` lingers on an idle API server connection.
         try:
             proc.stdin.close()
         except OSError:
             pass
+        threading.Timer(2.0, lambda: proc.poll() is None and proc.kill()).start()
 
     def close_all():
         try:
