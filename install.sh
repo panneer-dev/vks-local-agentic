@@ -1047,19 +1047,42 @@ registry_prefix() { if [ "$REGISTRY_MODE" = "external" ]; then echo "$REGISTRY_U
 # path like it breaks Mac -> API server. Without it, images still reach pods through the
 # shared image store: push-image keeps the localhost:PORT tag in the Mac's store, and the
 # kubelet reads that store over `container`'s own channel (no IP routing).
+container_network() { container inspect "$1" 2>/dev/null | tr -d ' \n' | grep -o '"network":"[^"]*"' | head -1 | cut -d'"' -f4; }
+REGISTRY_UNREACHABLE_FILE="$STATE_DIR/registry-unreachable"
 registry_node_check() {
   $DRY_RUN && return 0
   is_apple_cluster || return 0
-  local code
+  local code nnet rnet
+  nnet=$(container_network "$CLUSTER_NAME"); rnet=$(container_network "$REGISTRY_NAME")
+  if [ -n "$nnet" ] && [ -n "$rnet" ] && [ "$nnet" != "$rnet" ]; then
+    warn "registry ${REGISTRY_NAME} is on network '${rnet}', node ${CLUSTER_NAME} on '${nnet}'"
+  fi
   code=$(container exec "$CLUSTER_NAME" sh -c "curl -s -m 5 -o /dev/null -w '%{http_code}' http://$1/v2/ || echo 000" 2>/dev/null | tail -1) || true
+  mkdir -p "$STATE_DIR"
   case "$code" in
-    200|401) ok "node ${CLUSTER_NAME} reaches the registry at $1";;
-    *) if $SHARED_IMAGE_STORE; then
-         warn "node ${CLUSTER_NAME} can't reach the registry at $1 (VPN?). Pods still get pushed images through the shared image store (push-image keeps the tag on the Mac)"
+    200|401) rm -f "$REGISTRY_UNREACHABLE_FILE"
+             ok "node ${CLUSTER_NAME} reaches the registry at $1 (network ${nnet:-?}); push-image uses it";;
+    *) echo "$1" > "$REGISTRY_UNREACHABLE_FILE"
+       if $SHARED_IMAGE_STORE; then
+         warn "node ${CLUSTER_NAME} can't reach the registry at $1 (VPN? networks: node ${nnet:-?}, registry ${rnet:-?}). push-image falls back to the shared image store"
        else
-         warn "node ${CLUSTER_NAME} can't reach the registry at $1 (VPN?) and the shared image store is off: pushed images won't pull. Recreate with --shared-image-store"
+         warn "node ${CLUSTER_NAME} can't reach the registry at $1 (VPN? networks: node ${nnet:-?}, registry ${rnet:-?}). push-image falls back to ctr import into each node"
        fi;;
   esac
+}
+# Fallback without the registry: put an image straight into the nodes. With the shared
+# image store the kubelet reads the Mac's store (the tag is already there); without it,
+# stream the image into each node's containerd over `container exec` (no IP routing).
+node_import_image() { # node_import_image <ref>
+  if $SHARED_IMAGE_STORE; then ok "${1} is in the Mac's image store; nodes read it through the shared image store"; return 0; fi
+  local tar node; tar="${TMPDIR:-/tmp}/import-$$.tar"
+  run container image save --output "$tar" "$1" >/dev/null || die "container image save ${1} failed"
+  for node in $(kubectl get nodes -o jsonpath='{.items[*].metadata.name}' 2>/dev/null || echo "$CLUSTER_NAME"); do
+    if $DRY_RUN; then echo "  [dry-run] container exec -i ${node} ctr -n k8s.io images import - < ${tar}"; continue; fi
+    container exec -i "$node" ctr -n k8s.io images import --all-platforms - < "$tar" >/dev/null \
+      && ok "imported ${1} into ${node}" || warn "ctr import of ${1} into ${node} failed"
+  done
+  rm -f "$tar"
 }
 
 setup_registry() {
@@ -1187,11 +1210,14 @@ push_image() {
     run container image pull --platform "linux/${TARGET_ARCH}" "$src"
   fi
   run container image tag "$src" "$dst"
-  if run container image push --scheme http --platform "linux/${TARGET_ARCH}" "$dst"; then
+  if [ "$REGISTRY_MODE" != external ] && [ -f "$REGISTRY_UNREACHABLE_FILE" ]; then
+    warn "nodes can't reach the local registry (found by install); putting ${dst} on the nodes directly"
+    node_import_image "$dst"; ok "use image: ${dst} with imagePullPolicy: IfNotPresent"
+  elif run container image push --scheme http --platform "linux/${TARGET_ARCH}" "$dst"; then
     ok "pushed linux/${TARGET_ARCH}. Use image: ${dst}"
-  elif $SHARED_IMAGE_STORE; then
-    warn "push to $(registry_prefix) failed; ${dst} is tagged in the Mac's image store, which the nodes read through the shared image store"
-    ok "use image: ${dst} with imagePullPolicy: IfNotPresent"
+  elif [ "$REGISTRY_MODE" != external ]; then
+    warn "push to $(registry_prefix) failed; putting ${dst} on the nodes directly"
+    node_import_image "$dst"; ok "use image: ${dst} with imagePullPolicy: IfNotPresent"
   else
     die "push to $(registry_prefix) failed"
   fi
