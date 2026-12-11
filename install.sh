@@ -14,7 +14,7 @@ set -Eeuo pipefail
 # ----------------------------- pinned versions -------------------------------
 # Override any of these through the environment, e.g. KAGENT_VERSION=1.0.2 ./install.sh
 # Checked against upstream docs on 2026-12-05.
-INSTALLER_REV="2026-12-11.7"   # bumped on every change; printed at start and by 'agentpocctl version'
+INSTALLER_REV="2026-12-11.8"   # bumped on every change; printed at start and by 'agentpocctl version'
 : "${KAGENT_VERSION:=1.0.1}"                 # kagent CLI + charts (kagent.dev/docs/kagent/latest/setup/installation)
 : "${NODE_IMAGE:=docker.io/kindest/node:v1.37.0}" # `container cluster` defaults to v1.35.x; kagent 1.0 / Substrate 1.0 need 1.37+
 : "${MIN_CONTAINER_VERSION:=1.7.1}"          # apple/container with the `container cluster` command (renamed from `k8s`)
@@ -2462,15 +2462,28 @@ install_pki_step_ca() {
 }
 
 # ----------------------------- kagent + Substrate ----------------------------
+# The Homebrew build of the kagent CLI (version shows git_commit "Homebrew") fails at
+# "failed to read Substrate chart defaults: invalid Helm values or chart input" (seen on
+# the Mac with 1.0.1), so use the official release binary from kagent.dev/install instead.
+KAGENT_BIN="${KAGENT_BIN:-kagent}"
+kagent_is_brew() { "$1" version 2>/dev/null | grep -q '"git_commit":"Homebrew"'; }
 ensure_kagent_cli() {
-  local want="$KAGENT_VERSION" have_v=""
-  if have kagent; then have_v=$(kagent version 2>/dev/null | grep -Eo 'v?[0-9]+\.[0-9]+\.[0-9]+[^ "]*' | head -1 || true); fi
-  if [ "${have_v#v}" != "$want" ]; then
+  local want="$KAGENT_VERSION" have_v="" c
+  if have "$KAGENT_BIN"; then have_v=$("$KAGENT_BIN" version 2>/dev/null | grep -Eo 'v?[0-9]+\.[0-9]+\.[0-9]+[^ "]*' | head -1 || true); fi
+  if [ "${have_v#v}" != "$want" ] || kagent_is_brew "$KAGENT_BIN"; then
+    kagent_is_brew "$KAGENT_BIN" && warn "the kagent CLI on PATH is the Homebrew build ($(command -v "$KAGENT_BIN")); it can't read the Substrate chart. Installing the official v${want} CLI"
     log "Installing kagent CLI v${want}"
     if $DRY_RUN; then echo "  [dry-run] curl -sL https://kagent.dev/install | bash -s -- --version v${want}"
     else curl -fsSL https://kagent.dev/install | bash -s -- --version "v${want}"; fi
   fi
-  ok "kagent CLI $(kagent version 2>/dev/null | head -1 || echo "v$want")"
+  if ! $DRY_RUN && kagent_is_brew "$KAGENT_BIN"; then
+    # The official installer may put it in a directory that comes after Homebrew on PATH.
+    for c in /usr/local/bin/kagent "$HOME/.local/bin/kagent" "$HOME/bin/kagent" "$HOME/.kagent/bin/kagent"; do
+      if [ -x "$c" ] && ! kagent_is_brew "$c"; then KAGENT_BIN="$c"; break; fi
+    done
+    kagent_is_brew "$KAGENT_BIN" && die "only the Homebrew kagent CLI was found, and it can't install Agent Substrate. Run 'brew uninstall kagent' and rerun (the installer then fetches the official CLI), or set KAGENT_BIN=/path/to/official/kagent"
+  fi
+  ok "kagent CLI $("$KAGENT_BIN" version 2>/dev/null | head -1 || echo "v$want") ($(command -v "$KAGENT_BIN" 2>/dev/null || echo "$KAGENT_BIN"))"
 }
 
 # Helm releases that are not "deployed", as "namespace/name status" lines.
@@ -2572,7 +2585,7 @@ install_kagent() {
   # pointed at the gateway in configure_kagent_model.
   # shellcheck disable=SC2086
   if $DRY_RUN; then echo "  [dry-run] OPENAI_API_KEY=<placeholder> kagent $cfg_flag install"
-  elif ! OPENAI_API_KEY="$GATEWAY_CLIENT_KEY" kagent $cfg_flag install; then
+  elif ! OPENAI_API_KEY="$GATEWAY_CLIENT_KEY" "$KAGENT_BIN" $cfg_flag install; then
     explain_kagent_failure; die "kagent install failed (details above)"
   fi
 
