@@ -14,7 +14,7 @@ set -Eeuo pipefail
 # ----------------------------- pinned versions -------------------------------
 # Override any of these through the environment, e.g. KAGENT_VERSION=1.0.2 ./install.sh
 # Checked against upstream docs on 2026-12-05.
-INSTALLER_REV="2026-12-11.2"   # bumped on every change; printed at start and by 'agentpocctl version'
+INSTALLER_REV="2026-12-11.3"   # bumped on every change; printed at start and by 'agentpocctl version'
 : "${KAGENT_VERSION:=1.0.1}"                 # kagent CLI + charts (kagent.dev/docs/kagent/latest/setup/installation)
 : "${NODE_IMAGE:=docker.io/kindest/node:v1.37.0}" # `container cluster` defaults to v1.35.x; kagent 1.0 / Substrate 1.0 need 1.37+
 : "${MIN_CONTAINER_VERSION:=1.7.1}"          # apple/container with the `container cluster` command (renamed from `k8s`)
@@ -1018,8 +1018,13 @@ fi'
     echo "  [dry-run] container exec <each node> sh -c <add featureGates PodCertificateRequest, ClusterTrustBundleProjection to the kubelet config; restart kubelet>"
     return 0
   fi
+  # List the nodes BEFORE touching the manifests: the API server restarts right after and
+  # kubectl then gets "EOF", which left the kubelets without their gates (seen on the Mac).
+  local nodes
+  nodes=$(kubectl get nodes -o jsonpath='{.items[*].metadata.name}' 2>/dev/null || true)
+  [ -n "$nodes" ] || nodes="$CLUSTER_NAME"
   container exec "$CLUSTER_NAME" sh -c "$cp_script" >/dev/null || die "could not edit the control-plane manifests on ${CLUSTER_NAME}"
-  for node in $(kubectl get nodes -o jsonpath='{.items[*].metadata.name}'); do
+  for node in $nodes; do
     container exec "$node" sh -c "$kl_script" >/dev/null || warn "could not set the kubelet feature gates on ${node}"
   done
   # The API server restarts with the new flags; wait until it serves the v1beta1 APIs.
@@ -1051,9 +1056,21 @@ setup_registry() {
     else
       run container run -d --name "$REGISTRY_NAME" -p "127.0.0.1:${REGISTRY_PORT}:5000" "$REGISTRY_IMAGE" >/dev/null
     fi
-    $DRY_RUN || reg_ip=$(container inspect "$REGISTRY_NAME" 2>/dev/null | json_ipv4 address)
+    # container 1.x reports networks[].ipv4Address ("192.168.64.5/24"), 0.x networks[].address;
+    # right after `run -d` the address can still be empty, so retry for a bit.
+    local i insp
+    if ! $DRY_RUN; then
+      for i in $(seq 1 20); do
+        insp=$(container inspect "$REGISTRY_NAME" 2>/dev/null || true)
+        reg_ip=$(printf '%s' "$insp" | json_ipv4 ipv4Address)
+        [ -n "$reg_ip" ] || reg_ip=$(printf '%s' "$insp" | json_ipv4 address)
+        [ -n "$reg_ip" ] || reg_ip=$(printf '%s' "$insp" | json_ipv4 ipv4)
+        [ -n "$reg_ip" ] && break
+        sleep 1
+      done
+    fi
     $DRY_RUN && reg_ip="192.168.64.10"
-    [ -n "$reg_ip" ] || { warn "could not read the registry container's IP; nodes can't be wired to it"; return 0; }
+    [ -n "$reg_ip" ] || { warn "could not read the registry container's IP; nodes can't be wired to it (container inspect kagent-registry shows its networks)"; return 0; }
     endpoint="${reg_ip}:5000"; aliases="localhost:${REGISTRY_PORT} ${reg_ip}:5000 ${REGISTRY_NAME}:5000"
     ok "registry running at ${endpoint} (push from the Mac to localhost:${REGISTRY_PORT})"
   fi
@@ -2044,7 +2061,10 @@ prefetch_watch_stop() { [ -z "$PREFETCH_PID" ] || { kill "$PREFETCH_PID" 2>/dev/
 node_egress_check() {
   [ "$CLUSTER_PROFILE" = local ] && ! $DRY_RUN || return 0
   local code
-  code=$(probe_run default "curl -s -m 5 -o /dev/null -w '%{http_code}' https://registry.k8s.io/v2/ || echo 000" 2>&1 | tail -1)
+  # probe_run returns 1 when its pod can't run (e.g. its image can't be pulled on a node
+  # without internet); under set -e/pipefail that must not end the install.
+  code=$(probe_run default "curl -s -m 5 -o /dev/null -w '%{http_code}' https://registry.k8s.io/v2/ || echo 000" 2>&1 | tail -1) || true
+  case "$code" in [0-9][0-9][0-9]) ;; *) code="unknown: ${code:-no output}";; esac
   case "$code" in
     [1-5][0-9][0-9]) ok "nodes can reach the internet (registry.k8s.io: HTTP ${code})";;
     000) if [ "$PREFETCH_IMAGES" = on ]; then ok "nodes have no internet access: images come from the Mac (--prefetch-images on)"
