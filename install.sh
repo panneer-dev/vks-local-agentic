@@ -14,7 +14,7 @@ set -Eeuo pipefail
 # ----------------------------- pinned versions -------------------------------
 # Override any of these through the environment, e.g. KAGENT_VERSION=1.0.2 ./install.sh
 # Checked against upstream docs on 2026-12-05.
-INSTALLER_REV="2026-12-11.5"   # bumped on every change; printed at start and by 'agentpocctl version'
+INSTALLER_REV="2026-12-11.6"   # bumped on every change; printed at start and by 'agentpocctl version'
 : "${KAGENT_VERSION:=1.0.1}"                 # kagent CLI + charts (kagent.dev/docs/kagent/latest/setup/installation)
 : "${NODE_IMAGE:=docker.io/kindest/node:v1.37.0}" # `container cluster` defaults to v1.35.x; kagent 1.0 / Substrate 1.0 need 1.37+
 : "${MIN_CONTAINER_VERSION:=1.7.1}"          # apple/container with the `container cluster` command (renamed from `k8s`)
@@ -1012,20 +1012,20 @@ grep -q "PodCertificateRequest" "$f" && exit 0
 cp "$f" "$f.pre-gates"
 [ -z "$(tail -c1 "$f")" ] || echo >> "$f"
 if grep -q "^featureGates:" "$f"; then
-  sed -i "s|^featureGates:.*|featureGates:\n  PodCertificateRequest: true\n  ClusterTrustBundleProjection: true|" "$f"
+  sed -i "s|^featureGates:.*|featureGates:\n  PodCertificateRequest: true\n  ClusterTrustBundle: true\n  ClusterTrustBundleProjection: true|" "$f"
 else
-  printf "featureGates:\n  PodCertificateRequest: true\n  ClusterTrustBundleProjection: true\n" >> "$f"
+  printf "featureGates:\n  PodCertificateRequest: true\n  ClusterTrustBundle: true\n  ClusterTrustBundleProjection: true\n" >> "$f"
 fi
 systemctl restart kubelet
 sleep 15
 if ! systemctl is-active -q kubelet; then
-  journalctl -u kubelet --no-pager -n 15 >&2
+  journalctl -u kubelet --no-pager -n 300 | grep -m 8 -iE "panic|fatal|error|depends|unrecognized" >&2
   cp "$f.pre-gates" "$f"; systemctl restart kubelet
   echo "kubelet did not start with the gates; restored $f" >&2; exit 3
 fi'
   if $DRY_RUN; then
     echo "  [dry-run] container exec ${CLUSTER_NAME} sh -c <add --feature-gates=${CERT_GATES} and --runtime-config=${CERT_RUNTIME_CONFIG} to the static pod manifests>"
-    echo "  [dry-run] container exec <each node> sh -c <add featureGates PodCertificateRequest, ClusterTrustBundleProjection to the kubelet config; restart kubelet>"
+    echo "  [dry-run] container exec <each node> sh -c <add featureGates PodCertificateRequest, ClusterTrustBundle, ClusterTrustBundleProjection to the kubelet config; restart kubelet>"
     return 0
   fi
   # List the nodes BEFORE touching the manifests: the API server restarts right after and
