@@ -14,7 +14,7 @@ set -Eeuo pipefail
 # ----------------------------- pinned versions -------------------------------
 # Override any of these through the environment, e.g. KAGENT_VERSION=1.0.2 ./install.sh
 # Checked against upstream docs on 2026-12-05.
-INSTALLER_REV="2026-12-11.6"   # bumped on every change; printed at start and by 'agentpocctl version'
+INSTALLER_REV="2026-12-11.7"   # bumped on every change; printed at start and by 'agentpocctl version'
 : "${KAGENT_VERSION:=1.0.1}"                 # kagent CLI + charts (kagent.dev/docs/kagent/latest/setup/installation)
 : "${NODE_IMAGE:=docker.io/kindest/node:v1.37.0}" # `container cluster` defaults to v1.35.x; kagent 1.0 / Substrate 1.0 need 1.37+
 : "${MIN_CONTAINER_VERSION:=1.7.1}"          # apple/container with the `container cluster` command (renamed from `k8s`)
@@ -2514,20 +2514,21 @@ explain_kagent_failure() {
   for ns in "$KAGENT_NS" ate-system; do
     for name in $(helm_list_all -n "$ns" -q); do
       printf '    %s/%s\n' "$ns" "$name"
-      helm history "$name" -n "$ns" --max 3 2>/dev/null | sed 's/^/      /'
+      helm history "$name" -n "$ns" --max 3 2>/dev/null | sed 's/^/      /' || true
     done
   done
   printf '    pods not running:\n'
   for ns in "$KAGENT_NS" ate-system; do
     kubectl get pods -n "$ns" --no-headers 2>/dev/null \
-      | awk -v ns="$ns" '$3 != "Running" && $3 != "Completed" {print "      [" ns "] " $0}'
+      | awk -v ns="$ns" '$3 != "Running" && $3 != "Completed" {print "      [" ns "] " $0}' || true
   done
   printf '    pod certificate requests not issued (Substrate/kagent need these):\n'
-  kubectl get podcertificaterequests -A --no-headers 2>/dev/null | grep -v -i issued | tail -n 8 | sed 's/^/      /'
+  # grep -v finds nothing when every request is issued (or there are none): not an error.
+  kubectl get podcertificaterequests -A --no-headers 2>/dev/null | { grep -v -i issued || echo "none"; } | tail -n 8 | sed 's/^/      /' || true
   printf '    recent warnings:\n'
   for ns in "$KAGENT_NS" ate-system; do
     kubectl get events -n "$ns" --field-selector type=Warning --sort-by=.lastTimestamp 2>/dev/null \
-      | tail -n 8 | sed "s/^/      [$ns] /"
+      | tail -n 8 | sed "s/^/      [$ns] /" || true
   done
 }
 
