@@ -268,6 +268,26 @@ When the cluster's service-account signing key changes (rebuild/upgrade), rerun 
 update the issuer's inline keys. After moving to `wif`, archive the old API key in the Console
 (or `POST /v1/organizations/api_keys/{id}` with `{"status":"archived"}`).
 
+## kubectl behind a VPN (`api-tunnel`)
+
+Some corporate VPNs take over the route to Apple `container`'s vmnet network
+(192.168.64.0/24), so `kubectl` times out against the node IP even though the
+cluster is healthy. On the local profile the installer checks whether the API
+answers; if not (`API_TUNNEL=auto`, the default) it starts
+`components/api-tunnel/api_tunnel.py`, which listens on `127.0.0.1:16443` and
+relays each connection into the node through `container exec` (no IP routing,
+so the VPN can't break it). It then points the kubecontext's cluster at
+`https://127.0.0.1:16443`; 127.0.0.1 is already in the API server's cert SANs.
+
+```bash
+./agentpocctl api-tunnel start    # or: status | stop
+./agentpocctl install --api-tunnel on --api-tunnel-port 16443
+```
+
+The tunnel runs in the background (log and pid in the state dir); start it
+again after a reboot. `API_TUNNEL=off` never touches the kubeconfig.
+Datacenter profiles ignore it.
+
 ## Storage
 
 **Clusters whose storage is already managed (DC).** The installer installs no provisioner. Pass

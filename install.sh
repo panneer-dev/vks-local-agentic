@@ -14,7 +14,7 @@ set -Eeuo pipefail
 # ----------------------------- pinned versions -------------------------------
 # Override any of these through the environment, e.g. KAGENT_VERSION=1.0.2 ./install.sh
 # Checked against upstream docs on 2026-12-05.
-INSTALLER_REV="2026-12-11.1"   # bumped on every change; printed at start and by 'agentpocctl version'
+INSTALLER_REV="2026-12-11.2"   # bumped on every change; printed at start and by 'agentpocctl version'
 : "${KAGENT_VERSION:=1.0.1}"                 # kagent CLI + charts (kagent.dev/docs/kagent/latest/setup/installation)
 : "${NODE_IMAGE:=docker.io/kindest/node:v1.37.0}" # `container cluster` defaults to v1.35.x; kagent 1.0 / Substrate 1.0 need 1.37+
 : "${MIN_CONTAINER_VERSION:=1.7.1}"          # apple/container with the `container cluster` command (renamed from `k8s`)
@@ -41,6 +41,10 @@ INSTALLER_REV="2026-12-11.1"   # bumped on every change; printed at start and by
 CMD="install"
 ALL=false                  # --all: every core component (kagent + Substrate, Agent Gateway, monitoring, local CA)
 CLUSTER_PROFILE="auto"     # auto | local | datacenter: which cluster settings apply (see resolve_cluster_profile)
+API_TUNNEL="auto"          # auto | on | off: kubectl reaches the local cluster's API server through
+                           # 127.0.0.1:API_TUNNEL_PORT (container exec, not the VPN-affected route to
+                           # the node IP). auto = on for the local profile when the node IP is unreachable
+API_TUNNEL_PORT="16443"
 PREFETCH_IMAGES="auto"     # auto | on | off: pull every image on the Mac so nodes without internet run them
                            # (shared image store). auto = on for the local profile with the shared image store
 CREATE_CLUSTER=false
@@ -163,7 +167,7 @@ STORAGE_CLASS STORAGE STORAGE_DEFAULT BLOCK_CLASS FILE_CLASS NFS_SERVER NFS_SHAR
 NFS_CONTROLLER_REPLICAS VALUES_CSI_NFS HOSTPATH_CSI_VERSION SNAPSHOTTER_VERSION CSI_NFS_CHART_VERSION
 GATEWAY_BACKEND_FILE EXTRA_PROVIDERS ANTHROPIC_MODEL OPENAI_MODEL ANTHROPIC_AUTH ANTHROPIC_KEY_VOLUME BROKER_IMAGE BROKER_REPLICAS
 ANTHROPIC_FEDERATION_RULE_ID ANTHROPIC_ORGANIZATION_ID ANTHROPIC_SERVICE_ACCOUNT_ID ANTHROPIC_WORKSPACE_ID EGRESS_LOCKDOWN LOCKDOWN_NAMESPACES TRACING TRACING_BACKEND OTLP_ENDPOINT COLLECTOR_CONFIG_FILE
-CERT_MANAGER TRUST_MANAGER PKI ADDONS RENDER_DIR ALL CLUSTER_PROFILE PREFETCH_IMAGES
+CERT_MANAGER TRUST_MANAGER PKI ADDONS RENDER_DIR ALL CLUSTER_PROFILE PREFETCH_IMAGES API_TUNNEL API_TUNNEL_PORT
 MONITORING MONITORING_NS PROMETHEUS GRAFANA PROMETHEUS_RETENTION PROMETHEUS_STORAGE_SIZE PROMETHEUS_MEMORY_LIMIT
 GRAFANA_REPLICAS VALUES_PROMETHEUS VALUES_MONITORING_GRAFANA PROMETHEUS_CHART_VERSION
 WORKERPOOL_REPLICAS GATEWAY_REPLICAS COLLECTOR_REPLICAS OLLAMA_REPLICAS OLLAMA_CPU OLLAMA_MEMORY
@@ -230,6 +234,9 @@ USAGE
 
 COMMANDS
   install          (default) preflight, then install everything selected by flags
+  api-tunnel [start|stop|status]
+                   run/stop the localhost API forwarder for the local cluster (survives the
+                   installer; restart it after a reboot) and point the kubeconfig at it
   node-images      pull on the Mac every image a pod can't pull and restart those pods
                    (nodes without internet; e.g. after deploying an example)
   preflight        only check the current kubecontext and print what is missing
@@ -262,6 +269,13 @@ EVERYTHING
                            auto       = local with --create-cluster or when the current context
                                         is a `container cluster`, otherwise datacenter
                            (profiles: --profile local-container | datacenter set this and --all)
+  --api-tunnel auto|on|off  local cluster behind a VPN: kubectl talks to 127.0.0.1:PORT and a
+                           small forwarder (components/api-tunnel, python3) carries each
+                           connection into the node with `container exec`, so it doesn't need
+                           the route to the node IP that VPNs often take over. The kubeconfig
+                           entry is pointed at it (127.0.0.1 is in the API server certificate).
+                           auto (default): on for the local profile when the node IP is unreachable
+  --api-tunnel-port N      local port (default 16443)
   --prefetch-images auto|on|off
                            for nodes without internet (e.g. a locked-down laptop): pull every
                            image on the Mac and let the nodes use it through the shared image
@@ -488,6 +502,7 @@ parse_args() {
   if [ $# -gt 0 ]; then
     case "$1" in
       install|preflight|models|verify|verify-storage|wif-info|node-images) CMD="$1"; shift;;
+      api-tunnel) CMD="api-tunnel"; shift; TUNNEL_ACTION="${1:-start}"; [ $# -eq 0 ] || shift;;
       check-images) CMD="check-images"; shift; CHECK_IMAGES="$*"; set --;;
       push-image) CMD="push-image"; shift; PUSH_IMAGE="${1:-}"; [ -n "$PUSH_IMAGE" ] || die "push-image needs an image"; shift;;
     esac
@@ -498,6 +513,8 @@ parse_args() {
       --all) ALL=true;;
       --cluster-profile) CLUSTER_PROFILE="$2"; shift;;
       --prefetch-images) PREFETCH_IMAGES="$2"; shift;;
+      --api-tunnel) API_TUNNEL="$2"; shift;;
+      --api-tunnel-port) API_TUNNEL_PORT="$2"; shift;;
       --monitoring) MONITORING=true;;
       --monitoring-ns) MONITORING=true; MONITORING_NS="$2"; shift;;
       --prometheus) MONITORING=true; PROMETHEUS="$2"; shift;;
@@ -601,6 +618,8 @@ parse_args() {
   case "$CNI" in auto|cilium|kindnet) ;; *) die "--cni must be auto|cilium|kindnet";; esac
   case "$CLUSTER_PROFILE" in auto|local|datacenter) ;; *) die "--cluster-profile must be auto|local|datacenter";; esac
   case "$PREFETCH_IMAGES" in auto|on|off) ;; *) die "--prefetch-images must be auto|on|off";; esac
+  case "$API_TUNNEL" in auto|on|off) ;; *) die "--api-tunnel must be auto|on|off";; esac
+  case "$API_TUNNEL_PORT" in ''|*[!0-9]*) die "--api-tunnel-port must be a port number";; esac
   case "$PROMETHEUS" in install|http://*|https://*) ;; *) die "--prometheus must be install or an http(s) URL";; esac
   case "$GRAFANA" in install|none) ;; *) die "GRAFANA must be install or none";; esac
   if $ALL; then
@@ -953,6 +972,7 @@ create_cluster() {
     local ctx; ctx=$(kubectl config get-contexts -o name | grep -x "$CLUSTER_NAME" || kubectl config get-contexts -o name | grep -- "$CLUSTER_NAME" | head -1)
     [ -n "$ctx" ] || die "cluster created, but no kubecontext named like '${CLUSTER_NAME}' was found"
     kubectl config use-context "$ctx" >/dev/null
+    api_access   # write-config points at the node IP again; a VPN may hide it
     kubectl wait --for=condition=Ready nodes --all --timeout=5m >/dev/null && ok "nodes Ready (context ${ctx})"
   fi
   if [ -n "$m" ] && [ "$m" -lt 37 ]; then enable_cert_feature_gates; fi
@@ -2030,6 +2050,54 @@ node_egress_check() {
     000) if [ "$PREFETCH_IMAGES" = on ]; then ok "nodes have no internet access: images come from the Mac (--prefetch-images on)"
          else bad "nodes have no internet access and --prefetch-images is off: pods can't pull images. Rerun with --prefetch-images on"; PRE_FAIL=1; fi;;
     *)   warn "could not test the nodes' internet access (${code}). If pods stay in ImagePullBackOff, rerun with --prefetch-images on";;
+  esac
+}
+
+# ----------------------------- API access behind a VPN -----------------------
+TUNNEL_PID_FILE="$STATE_DIR/api-tunnel.pid"
+tunnel_running() { [ -f "$TUNNEL_PID_FILE" ] && kill -0 "$(cat "$TUNNEL_PID_FILE")" 2>/dev/null; }
+kube_cluster_of_context() { kubectl config view -o jsonpath="{.contexts[?(@.name==\"$1\")].context.cluster}" 2>/dev/null; }
+api_reachable() { kubectl version --request-timeout=5s >/dev/null 2>&1; }
+api_tunnel_start() {
+  local ctx cl
+  ctx=$(kubectl config current-context 2>/dev/null || true); [ -n "$ctx" ] || ctx="$CLUSTER_NAME"
+  if $DRY_RUN; then
+    echo "  [dry-run] python3 components/api-tunnel/api_tunnel.py --node ${CLUSTER_NAME} --port ${API_TUNNEL_PORT} (background)"
+    echo "  [dry-run] kubectl config set-cluster <cluster of ${ctx}> --server=https://127.0.0.1:${API_TUNNEL_PORT}"
+    return 0
+  fi
+  have python3 || die "the API tunnel needs python3 (xcode-select --install)"
+  have container || die "the API tunnel needs Apple's container CLI"
+  mkdir -p "$STATE_DIR"
+  if ! tunnel_running; then
+    nohup python3 "$SCRIPT_DIR/components/api-tunnel/api_tunnel.py" --node "$CLUSTER_NAME" --port "$API_TUNNEL_PORT" \
+      >> "$STATE_DIR/api-tunnel.log" 2>&1 &
+    echo $! > "$TUNNEL_PID_FILE"
+    sleep 1
+    tunnel_running || die "the API tunnel didn't start (see $STATE_DIR/api-tunnel.log; is port ${API_TUNNEL_PORT} free?)"
+  fi
+  cl=$(kube_cluster_of_context "$ctx"); [ -n "$cl" ] || cl="$ctx"
+  kubectl config set-cluster "$cl" --server="https://127.0.0.1:${API_TUNNEL_PORT}" >/dev/null
+  local i; for i in 1 2 3 4 5 6; do api_reachable && break; sleep 2; done
+  if api_reachable; then ok "API server via 127.0.0.1:${API_TUNNEL_PORT} (tunnel pid $(cat "$TUNNEL_PID_FILE"), kubeconfig cluster ${cl})"
+  else warn "the tunnel runs but kubectl still can't reach the API server; see $STATE_DIR/api-tunnel.log"; fi
+}
+api_tunnel_stop() {
+  if tunnel_running; then kill "$(cat "$TUNNEL_PID_FILE")" 2>/dev/null || true; ok "API tunnel stopped"; else ok "no API tunnel running"; fi
+  rm -f "$TUNNEL_PID_FILE"
+  warn "the kubeconfig still points at 127.0.0.1:${API_TUNNEL_PORT}; restore it with: container cluster write-config --name ${CLUSTER_NAME}"
+}
+# After the kubeconfig is (re)written: decide whether kubectl needs the tunnel.
+api_access() {
+  [ "$CLUSTER_PROFILE" = local ] || return 0
+  case "$API_TUNNEL" in
+    off) return 0;;
+    on)  log "API server through a localhost tunnel (--api-tunnel on)"; api_tunnel_start;;
+    auto)
+      $DRY_RUN && return 0
+      api_reachable && return 0
+      log "kubectl can't reach the API server at $(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}' 2>/dev/null) (VPN?); using a localhost tunnel"
+      api_tunnel_start;;
   esac
 }
 
@@ -3215,6 +3283,12 @@ main() {
     verify) $MODEL_SET || MODEL=""; check_images; verify_model_path || exit 1; verify_storage || exit 1; [ "$ARCH_FAIL" -eq 0 ] || exit 1; return;;
     verify-storage) verify_storage || exit 1; return;;
     wif-info) wif_info; return;;
+    api-tunnel) case "${TUNNEL_ACTION:-start}" in
+                  start) log "API server through a localhost tunnel"; api_tunnel_start;;
+                  stop) api_tunnel_stop;;
+                  status) if tunnel_running; then ok "running (pid $(cat "$TUNNEL_PID_FILE")) on 127.0.0.1:${API_TUNNEL_PORT}"; else warn "not running"; fi;;
+                  *) die "api-tunnel start|stop|status";;
+                esac; return;;
     node-images) PREFETCH_IMAGES=on; have container || die "node-images needs Apple's container CLI"
                  mkdir -p "$STATE_DIR"; rm -f "$STATE_DIR/prefetch-failed"
                  log "Pulling on the Mac the images pods can't pull"; prefetch_pass; ok "done"; return;;
@@ -3223,7 +3297,7 @@ main() {
   resolve_cluster_profile
   check_host
   if $CREATE_CLUSTER; then create_cluster
-  else log "Using the current kubecontext: $(kubectl config current-context 2>/dev/null || echo '<none>')"; fi
+  else log "Using the current kubecontext: $(kubectl config current-context 2>/dev/null || echo '<none>')"; api_access; fi
 
   log "Main model: provider ${PROVIDER}${MODEL:+, model ${MODEL}}${PROVIDER_WHY:+ (${PROVIDER_WHY})}"
   resolve_storage
