@@ -14,7 +14,7 @@ set -Eeuo pipefail
 # ----------------------------- pinned versions -------------------------------
 # Override any of these through the environment, e.g. KAGENT_VERSION=1.0.2 ./install.sh
 # Checked against upstream docs on 2026-12-05.
-INSTALLER_REV="2026-12-11.2"   # bumped on every change; printed at start and by 'agentpocctl version'
+INSTALLER_REV="2026-12-11.3"   # bumped on every change; printed at start and by 'agentpocctl version'
 : "${KAGENT_VERSION:=1.0.1}"                 # kagent CLI + charts (kagent.dev/docs/kagent/latest/setup/installation)
 : "${NODE_IMAGE:=docker.io/kindest/node:v1.37.0}" # `container cluster` defaults to v1.35.x; kagent 1.0 / Substrate 1.0 need 1.37+
 : "${MIN_CONTAINER_VERSION:=1.7.1}"          # apple/container with the `container cluster` command (renamed from `k8s`)
@@ -1018,8 +1018,13 @@ fi'
     echo "  [dry-run] container exec <each node> sh -c <add featureGates PodCertificateRequest, ClusterTrustBundleProjection to the kubelet config; restart kubelet>"
     return 0
   fi
+  # List the nodes BEFORE touching the manifests: the API server restarts right after and
+  # kubectl then gets "EOF", which left the kubelets without their gates (seen on the Mac).
+  local nodes
+  nodes=$(kubectl get nodes -o jsonpath='{.items[*].metadata.name}' 2>/dev/null || true)
+  [ -n "$nodes" ] || nodes="$CLUSTER_NAME"
   container exec "$CLUSTER_NAME" sh -c "$cp_script" >/dev/null || die "could not edit the control-plane manifests on ${CLUSTER_NAME}"
-  for node in $(kubectl get nodes -o jsonpath='{.items[*].metadata.name}'); do
+  for node in $nodes; do
     container exec "$node" sh -c "$kl_script" >/dev/null || warn "could not set the kubelet feature gates on ${node}"
   done
   # The API server restarts with the new flags; wait until it serves the v1beta1 APIs.
@@ -1038,6 +1043,48 @@ fi'
 # Prefix to push to / use in pod specs for the configured registry.
 registry_prefix() { if [ "$REGISTRY_MODE" = "external" ]; then echo "$REGISTRY_URL"; else echo "localhost:${REGISTRY_PORT}"; fi; }
 
+# Can the node reach the registry container over vmnet? A corporate VPN can break that
+# path like it breaks Mac -> API server. Without it, images still reach pods through the
+# shared image store: push-image keeps the localhost:PORT tag in the Mac's store, and the
+# kubelet reads that store over `container`'s own channel (no IP routing).
+container_network() { container inspect "$1" 2>/dev/null | tr -d ' \n' | grep -o '"network":"[^"]*"' | head -1 | cut -d'"' -f4; }
+REGISTRY_UNREACHABLE_FILE="$STATE_DIR/registry-unreachable"
+registry_node_check() {
+  $DRY_RUN && return 0
+  is_apple_cluster || return 0
+  local code nnet rnet
+  nnet=$(container_network "$CLUSTER_NAME"); rnet=$(container_network "$REGISTRY_NAME")
+  if [ -n "$nnet" ] && [ -n "$rnet" ] && [ "$nnet" != "$rnet" ]; then
+    warn "registry ${REGISTRY_NAME} is on network '${rnet}', node ${CLUSTER_NAME} on '${nnet}'"
+  fi
+  code=$(container exec "$CLUSTER_NAME" sh -c "curl -s -m 5 -o /dev/null -w '%{http_code}' http://$1/v2/ || echo 000" 2>/dev/null | tail -1) || true
+  mkdir -p "$STATE_DIR"
+  case "$code" in
+    200|401) rm -f "$REGISTRY_UNREACHABLE_FILE"
+             ok "node ${CLUSTER_NAME} reaches the registry at $1 (network ${nnet:-?}); push-image uses it";;
+    *) echo "$1" > "$REGISTRY_UNREACHABLE_FILE"
+       if $SHARED_IMAGE_STORE; then
+         warn "node ${CLUSTER_NAME} can't reach the registry at $1 (VPN? networks: node ${nnet:-?}, registry ${rnet:-?}). push-image falls back to the shared image store"
+       else
+         warn "node ${CLUSTER_NAME} can't reach the registry at $1 (VPN? networks: node ${nnet:-?}, registry ${rnet:-?}). push-image falls back to ctr import into each node"
+       fi;;
+  esac
+}
+# Fallback without the registry: put an image straight into the nodes. With the shared
+# image store the kubelet reads the Mac's store (the tag is already there); without it,
+# stream the image into each node's containerd over `container exec` (no IP routing).
+node_import_image() { # node_import_image <ref>
+  if $SHARED_IMAGE_STORE; then ok "${1} is in the Mac's image store; nodes read it through the shared image store"; return 0; fi
+  local tar node; tar="${TMPDIR:-/tmp}/import-$$.tar"
+  run container image save --output "$tar" "$1" >/dev/null || die "container image save ${1} failed"
+  for node in $(kubectl get nodes -o jsonpath='{.items[*].metadata.name}' 2>/dev/null || echo "$CLUSTER_NAME"); do
+    if $DRY_RUN; then echo "  [dry-run] container exec -i ${node} ctr -n k8s.io images import - < ${tar}"; continue; fi
+    container exec -i "$node" ctr -n k8s.io images import --all-platforms - < "$tar" >/dev/null \
+      && ok "imported ${1} into ${node}" || warn "ctr import of ${1} into ${node} failed"
+  done
+  rm -f "$tar"
+}
+
 setup_registry() {
   local reg_ip="" endpoint aliases
   if [ "$REGISTRY_MODE" = "external" ]; then
@@ -1051,11 +1098,24 @@ setup_registry() {
     else
       run container run -d --name "$REGISTRY_NAME" -p "127.0.0.1:${REGISTRY_PORT}:5000" "$REGISTRY_IMAGE" >/dev/null
     fi
-    $DRY_RUN || reg_ip=$(container inspect "$REGISTRY_NAME" 2>/dev/null | json_ipv4 address)
+    # container 1.x reports networks[].ipv4Address ("192.168.64.5/24"), 0.x networks[].address;
+    # right after `run -d` the address can still be empty, so retry for a bit.
+    local i insp
+    if ! $DRY_RUN; then
+      for i in $(seq 1 20); do
+        insp=$(container inspect "$REGISTRY_NAME" 2>/dev/null || true)
+        reg_ip=$(printf '%s' "$insp" | json_ipv4 ipv4Address)
+        [ -n "$reg_ip" ] || reg_ip=$(printf '%s' "$insp" | json_ipv4 address)
+        [ -n "$reg_ip" ] || reg_ip=$(printf '%s' "$insp" | json_ipv4 ipv4)
+        [ -n "$reg_ip" ] && break
+        sleep 1
+      done
+    fi
     $DRY_RUN && reg_ip="192.168.64.10"
-    [ -n "$reg_ip" ] || { warn "could not read the registry container's IP; nodes can't be wired to it"; return 0; }
+    [ -n "$reg_ip" ] || { warn "could not read the registry container's IP; nodes can't be wired to it (container inspect kagent-registry shows its networks)"; return 0; }
     endpoint="${reg_ip}:5000"; aliases="localhost:${REGISTRY_PORT} ${reg_ip}:5000 ${REGISTRY_NAME}:5000"
     ok "registry running at ${endpoint} (push from the Mac to localhost:${REGISTRY_PORT})"
+    registry_node_check "$endpoint"
   fi
 
   # Nodes are VMs the `container` CLI hides, so a small DaemonSet writes containerd
@@ -1150,8 +1210,17 @@ push_image() {
     run container image pull --platform "linux/${TARGET_ARCH}" "$src"
   fi
   run container image tag "$src" "$dst"
-  run container image push --scheme http --platform "linux/${TARGET_ARCH}" "$dst"
-  ok "pushed linux/${TARGET_ARCH}. Use image: ${dst}"
+  if [ "$REGISTRY_MODE" != external ] && [ -f "$REGISTRY_UNREACHABLE_FILE" ]; then
+    warn "nodes can't reach the local registry (found by install); putting ${dst} on the nodes directly"
+    node_import_image "$dst"; ok "use image: ${dst} with imagePullPolicy: IfNotPresent"
+  elif run container image push --scheme http --platform "linux/${TARGET_ARCH}" "$dst"; then
+    ok "pushed linux/${TARGET_ARCH}. Use image: ${dst}"
+  elif [ "$REGISTRY_MODE" != external ]; then
+    warn "push to $(registry_prefix) failed; putting ${dst} on the nodes directly"
+    node_import_image "$dst"; ok "use image: ${dst} with imagePullPolicy: IfNotPresent"
+  else
+    die "push to $(registry_prefix) failed"
+  fi
 }
 
 # ----------------------------- preflight -------------------------------------
@@ -2044,7 +2113,10 @@ prefetch_watch_stop() { [ -z "$PREFETCH_PID" ] || { kill "$PREFETCH_PID" 2>/dev/
 node_egress_check() {
   [ "$CLUSTER_PROFILE" = local ] && ! $DRY_RUN || return 0
   local code
-  code=$(probe_run default "curl -s -m 5 -o /dev/null -w '%{http_code}' https://registry.k8s.io/v2/ || echo 000" 2>&1 | tail -1)
+  # probe_run returns 1 when its pod can't run (e.g. its image can't be pulled on a node
+  # without internet); under set -e/pipefail that must not end the install.
+  code=$(probe_run default "curl -s -m 5 -o /dev/null -w '%{http_code}' https://registry.k8s.io/v2/ || echo 000" 2>&1 | tail -1) || true
+  case "$code" in [0-9][0-9][0-9]) ;; *) code="unknown: ${code:-no output}";; esac
   case "$code" in
     [1-5][0-9][0-9]) ok "nodes can reach the internet (registry.k8s.io: HTTP ${code})";;
     000) if [ "$PREFETCH_IMAGES" = on ]; then ok "nodes have no internet access: images come from the Mac (--prefetch-images on)"
