@@ -1043,6 +1043,25 @@ fi'
 # Prefix to push to / use in pod specs for the configured registry.
 registry_prefix() { if [ "$REGISTRY_MODE" = "external" ]; then echo "$REGISTRY_URL"; else echo "localhost:${REGISTRY_PORT}"; fi; }
 
+# Can the node reach the registry container over vmnet? A corporate VPN can break that
+# path like it breaks Mac -> API server. Without it, images still reach pods through the
+# shared image store: push-image keeps the localhost:PORT tag in the Mac's store, and the
+# kubelet reads that store over `container`'s own channel (no IP routing).
+registry_node_check() {
+  $DRY_RUN && return 0
+  is_apple_cluster || return 0
+  local code
+  code=$(container exec "$CLUSTER_NAME" sh -c "curl -s -m 5 -o /dev/null -w '%{http_code}' http://$1/v2/ || echo 000" 2>/dev/null | tail -1) || true
+  case "$code" in
+    200|401) ok "node ${CLUSTER_NAME} reaches the registry at $1";;
+    *) if $SHARED_IMAGE_STORE; then
+         warn "node ${CLUSTER_NAME} can't reach the registry at $1 (VPN?). Pods still get pushed images through the shared image store (push-image keeps the tag on the Mac)"
+       else
+         warn "node ${CLUSTER_NAME} can't reach the registry at $1 (VPN?) and the shared image store is off: pushed images won't pull. Recreate with --shared-image-store"
+       fi;;
+  esac
+}
+
 setup_registry() {
   local reg_ip="" endpoint aliases
   if [ "$REGISTRY_MODE" = "external" ]; then
@@ -1073,6 +1092,7 @@ setup_registry() {
     [ -n "$reg_ip" ] || { warn "could not read the registry container's IP; nodes can't be wired to it (container inspect kagent-registry shows its networks)"; return 0; }
     endpoint="${reg_ip}:5000"; aliases="localhost:${REGISTRY_PORT} ${reg_ip}:5000 ${REGISTRY_NAME}:5000"
     ok "registry running at ${endpoint} (push from the Mac to localhost:${REGISTRY_PORT})"
+    registry_node_check "$endpoint"
   fi
 
   # Nodes are VMs the `container` CLI hides, so a small DaemonSet writes containerd
@@ -1167,8 +1187,14 @@ push_image() {
     run container image pull --platform "linux/${TARGET_ARCH}" "$src"
   fi
   run container image tag "$src" "$dst"
-  run container image push --scheme http --platform "linux/${TARGET_ARCH}" "$dst"
-  ok "pushed linux/${TARGET_ARCH}. Use image: ${dst}"
+  if run container image push --scheme http --platform "linux/${TARGET_ARCH}" "$dst"; then
+    ok "pushed linux/${TARGET_ARCH}. Use image: ${dst}"
+  elif $SHARED_IMAGE_STORE; then
+    warn "push to $(registry_prefix) failed; ${dst} is tagged in the Mac's image store, which the nodes read through the shared image store"
+    ok "use image: ${dst} with imagePullPolicy: IfNotPresent"
+  else
+    die "push to $(registry_prefix) failed"
+  fi
 }
 
 # ----------------------------- preflight -------------------------------------
