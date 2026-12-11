@@ -14,7 +14,7 @@ set -Eeuo pipefail
 # ----------------------------- pinned versions -------------------------------
 # Override any of these through the environment, e.g. KAGENT_VERSION=1.0.2 ./install.sh
 # Checked against upstream docs on 2026-12-05.
-INSTALLER_REV="2026-12-11.4"   # bumped on every change; printed at start and by 'agentpocctl version'
+INSTALLER_REV="2026-12-11.5"   # bumped on every change; printed at start and by 'agentpocctl version'
 : "${KAGENT_VERSION:=1.0.1}"                 # kagent CLI + charts (kagent.dev/docs/kagent/latest/setup/installation)
 : "${NODE_IMAGE:=docker.io/kindest/node:v1.37.0}" # `container cluster` defaults to v1.35.x; kagent 1.0 / Substrate 1.0 need 1.37+
 : "${MIN_CONTAINER_VERSION:=1.7.1}"          # apple/container with the `container cluster` command (renamed from `k8s`)
@@ -1004,14 +1004,24 @@ else
   sed -i "s|^\( *\)- kube-apiserver\$|&\n\1- --runtime-config='"$CERT_RUNTIME_CONFIG"'|" "$f"
 fi
 grep -c -e PodCertificateRequest -e podcertificaterequests $M/*.yaml'
+  # Back up the kubelet config, make sure the file ends with a newline before appending
+  # (otherwise "featureGates:" glues onto the last line and the kubelet can't start, so
+  # the API server static pod never comes back), and roll back if the kubelet won't run.
   kl_script='f=/var/lib/kubelet/config.yaml
-if ! grep -q "PodCertificateRequest" "$f"; then
-  if grep -q "^featureGates:" "$f"; then
-    sed -i "s|^featureGates:.*|featureGates:\n  PodCertificateRequest: true\n  ClusterTrustBundleProjection: true|" "$f"
-  else
-    printf "featureGates:\n  PodCertificateRequest: true\n  ClusterTrustBundleProjection: true\n" >> "$f"
-  fi
-  systemctl --no-block restart kubelet
+grep -q "PodCertificateRequest" "$f" && exit 0
+cp "$f" "$f.pre-gates"
+[ -z "$(tail -c1 "$f")" ] || echo >> "$f"
+if grep -q "^featureGates:" "$f"; then
+  sed -i "s|^featureGates:.*|featureGates:\n  PodCertificateRequest: true\n  ClusterTrustBundleProjection: true|" "$f"
+else
+  printf "featureGates:\n  PodCertificateRequest: true\n  ClusterTrustBundleProjection: true\n" >> "$f"
+fi
+systemctl restart kubelet
+sleep 15
+if ! systemctl is-active -q kubelet; then
+  journalctl -u kubelet --no-pager -n 15 >&2
+  cp "$f.pre-gates" "$f"; systemctl restart kubelet
+  echo "kubelet did not start with the gates; restored $f" >&2; exit 3
 fi'
   if $DRY_RUN; then
     echo "  [dry-run] container exec ${CLUSTER_NAME} sh -c <add --feature-gates=${CERT_GATES} and --runtime-config=${CERT_RUNTIME_CONFIG} to the static pod manifests>"
@@ -1027,7 +1037,7 @@ fi'
   container exec "$CLUSTER_NAME" sh -c "$cp_script" >/dev/null || die "could not edit the control-plane manifests on ${CLUSTER_NAME}"
   for node in $nodes; do
     echo "  · kubelet feature gates on ${node}"
-    container exec "$node" sh -c "$kl_script" >/dev/null || warn "could not set the kubelet feature gates on ${node}"
+    container exec "$node" sh -c "$kl_script" >/dev/null || warn "could not set the kubelet feature gates on ${node} (kubelet log above; config restored)"
   done
   # Wait inside the node first (no tunnel, no VPN), then through kubectl. Every kubectl call
   # has a request timeout: a connection cut by the API server restart must not hang the run.
