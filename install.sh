@@ -14,7 +14,7 @@ set -Eeuo pipefail
 # ----------------------------- pinned versions -------------------------------
 # Override any of these through the environment, e.g. KAGENT_VERSION=1.0.2 ./install.sh
 # Checked against upstream docs on 2026-12-05.
-INSTALLER_REV="2026-12-10.6"   # bumped on every change; printed at start and by 'agentpocctl version'
+INSTALLER_REV="2026-12-11.1"   # bumped on every change; printed at start and by 'agentpocctl version'
 : "${KAGENT_VERSION:=1.0.1}"                 # kagent CLI + charts (kagent.dev/docs/kagent/latest/setup/installation)
 : "${NODE_IMAGE:=docker.io/kindest/node:v1.37.0}" # `container cluster` defaults to v1.35.x; kagent 1.0 / Substrate 1.0 need 1.37+
 : "${MIN_CONTAINER_VERSION:=1.7.1}"          # apple/container with the `container cluster` command (renamed from `k8s`)
@@ -279,7 +279,10 @@ CLUSTER
   --create-cluster         create an Apple container cluster (`container cluster create`,
                            apple/container >= 1.7.1, macOS 26+)
   --name NAME              cluster name, also the kubecontext (default: kagent)
-  --node-image IMG         node image (default: kindest/node:v1.37.0). Must be >= v1.37:
+  --node-image IMG         node image (default: kindest/node:v1.37.0). v1.35/v1.36 work too: the
+                           installer then switches on PodCertificateRequest, ClusterTrustBundle,
+                           ClusterTrustBundleProjection and certificates.k8s.io/v1beta1 inside the
+                           node after creation. Otherwise >= v1.37:
                            `container cluster` can't set feature gates or runtime-config
   --cpus N / --memory SIZE control-plane (or single) node size (default: 6 / 12g)
   --workers N              worker VMs (default: 0 = single node)
@@ -871,9 +874,10 @@ check_host() {
 create_cluster() {
   log "Creating Apple container cluster '${CLUSTER_NAME}' (${NODE_IMAGE}, CNI ${CNI})"
   local m; m=$(node_image_minor)
-  if [ -n "$m" ] && [ "$m" -lt 37 ]; then
-    die "'container cluster' has no way to set feature gates or --runtime-config, so pod certificates and ClusterTrustBundles need a node image >= v1.37 (got ${NODE_IMAGE})"
+  if [ -n "$m" ] && [ "$m" -lt 35 ]; then
+    die "Agent Substrate needs pod certificates and ClusterTrustBundles: node image >= v1.37, or v1.35/v1.36 with the gates the installer switches on (got ${NODE_IMAGE})"
   fi
+  [ -n "$m" ] && [ "$m" -lt 37 ] && ok "node image ${NODE_IMAGE}: the installer switches on the pod-certificate feature gates inside the node after creation"
   if container cluster list -q 2>/dev/null | grep -qx "$CLUSTER_NAME"; then
     ok "cluster already exists; reusing it"
   else
@@ -912,7 +916,9 @@ create_cluster() {
       # whose nodes have no internet: it hung pulling images the Mac had). So bake the
       # images into a node image of our own, imported into the node's containerd at boot.
       local preload_img a args=() next=false
-      if preload_img=$(build_preload_node_image "${cni_file:-}"); then
+      if [ -n "$m" ] && [ "$m" -lt 37 ]; then
+        :   # the stock < 1.37 node images boot fine without internet; nothing to bake in
+      elif preload_img=$(build_preload_node_image "${cni_file:-}"); then
         for a in "$@"; do if $next; then args+=("$preload_img"); next=false; else args+=("$a"); fi
           [ "$a" = "--node-image" ] && next=true; done
         set -- "${args[@]}"
@@ -922,7 +928,7 @@ create_cluster() {
       fi
       # Either way, alias kubeadm's pause tag on the node as soon as it boots (cheap, idempotent).
       local want_pause; want_pause=$($DRY_RUN || control_plane_images | grep '^registry.k8s.io/pause:' | sort -V | tail -1)
-      if [ -n "$want_pause" ] && ! $DRY_RUN; then ( trap - ERR; set +e; node_early_fixup "$want_pause" ) & fi
+      if [ -n "$want_pause" ] && ! $DRY_RUN && { [ -z "$m" ] || [ "$m" -ge 37 ]; }; then ( trap - ERR; set +e; node_early_fixup "$want_pause" ) & fi
     fi
     if $DRY_RUN; then run container cluster create "$@"
     else
@@ -949,6 +955,63 @@ create_cluster() {
     kubectl config use-context "$ctx" >/dev/null
     kubectl wait --for=condition=Ready nodes --all --timeout=5m >/dev/null && ok "nodes Ready (context ${ctx})"
   fi
+  if [ -n "$m" ] && [ "$m" -lt 37 ]; then enable_cert_feature_gates; fi
+}
+
+# ----------------------------- v1.35 / v1.36 nodes ---------------------------
+# `container cluster create` can't pass feature gates or --runtime-config to kubeadm, so on
+# a < 1.37 node image switch them on afterwards, inside the nodes: the control-plane static
+# pod manifests (the kubelet restarts those pods when the file changes) and every kubelet's
+# config. Idempotent: reruns leave already-set flags alone.
+CERT_GATES="PodCertificateRequest=true,ClusterTrustBundle=true,ClusterTrustBundleProjection=true"
+CERT_RUNTIME_CONFIG="certificates.k8s.io/v1beta1/podcertificaterequests=true,certificates.k8s.io/v1beta1/clustertrustbundles=true"
+enable_cert_feature_gates() {
+  log "Switching on pod certificates + ClusterTrustBundles (feature gates, certificates.k8s.io/v1beta1) on the nodes"
+  local cp_script kl_script node
+  cp_script='M=/etc/kubernetes/manifests
+for c in kube-apiserver kube-controller-manager kube-scheduler; do
+  f=$M/$c.yaml; [ -f "$f" ] || continue
+  if grep -q -- "--feature-gates=" "$f"; then
+    grep -q "PodCertificateRequest" "$f" || sed -i "s|--feature-gates=\(.*\)|--feature-gates=\1,'"$CERT_GATES"'|" "$f"
+  else
+    sed -i "s|^\( *\)- $c\$|&\n\1- --feature-gates='"$CERT_GATES"'|" "$f"
+  fi
+done
+f=$M/kube-apiserver.yaml
+if grep -q -- "--runtime-config=" "$f"; then
+  grep -q "podcertificaterequests" "$f" || sed -i "s|--runtime-config=\(.*\)|--runtime-config=\1,'"$CERT_RUNTIME_CONFIG"'|" "$f"
+else
+  sed -i "s|^\( *\)- kube-apiserver\$|&\n\1- --runtime-config='"$CERT_RUNTIME_CONFIG"'|" "$f"
+fi
+grep -c -e PodCertificateRequest -e podcertificaterequests $M/*.yaml'
+  kl_script='f=/var/lib/kubelet/config.yaml
+if ! grep -q "PodCertificateRequest" "$f"; then
+  if grep -q "^featureGates:" "$f"; then
+    sed -i "s|^featureGates:.*|featureGates:\n  PodCertificateRequest: true\n  ClusterTrustBundleProjection: true|" "$f"
+  else
+    printf "featureGates:\n  PodCertificateRequest: true\n  ClusterTrustBundleProjection: true\n" >> "$f"
+  fi
+  systemctl restart kubelet
+fi'
+  if $DRY_RUN; then
+    echo "  [dry-run] container exec ${CLUSTER_NAME} sh -c <add --feature-gates=${CERT_GATES} and --runtime-config=${CERT_RUNTIME_CONFIG} to the static pod manifests>"
+    echo "  [dry-run] container exec <each node> sh -c <add featureGates PodCertificateRequest, ClusterTrustBundleProjection to the kubelet config; restart kubelet>"
+    return 0
+  fi
+  container exec "$CLUSTER_NAME" sh -c "$cp_script" >/dev/null || die "could not edit the control-plane manifests on ${CLUSTER_NAME}"
+  for node in $(kubectl get nodes -o jsonpath='{.items[*].metadata.name}'); do
+    container exec "$node" sh -c "$kl_script" >/dev/null || warn "could not set the kubelet feature gates on ${node}"
+  done
+  # The API server restarts with the new flags; wait until it serves the v1beta1 APIs.
+  local i
+  for i in $(seq 1 60); do
+    if kubectl api-resources --api-group=certificates.k8s.io -o name 2>/dev/null | grep -q '^podcertificaterequests'; then break; fi
+    sleep 5
+  done
+  kubectl api-resources --api-group=certificates.k8s.io -o name 2>/dev/null | grep -q '^podcertificaterequests' \
+    || die "the API server didn't come back with podcertificaterequests after enabling the gates (container exec ${CLUSTER_NAME} crictl ps -a)"
+  kubectl wait --for=condition=Ready nodes --all --timeout=3m >/dev/null || true
+  ok "pod certificates and ClusterTrustBundles served (certificates.k8s.io/v1beta1); kubelets have the projection gates"
 }
 
 # ----------------------------- local registry --------------------------------

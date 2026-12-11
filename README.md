@@ -132,6 +132,15 @@ settings** the installer touches:
 | Local LLM | `--llm host` (Ollama on the Mac) | `--llm host` refused unless `--llm-host-ip`; use `cluster` or `external` |
 | CNI check | warns if Cilium is missing | skipped (your CNI) |
 
+**Kubernetes 1.35 on the local cluster.** `local-container` uses `kindest/node:v1.35.5`
+(apple/container's default; v1.37.0 hangs in `kubeadm init` on locked-down laptops whose nodes
+have no internet). `container cluster create` can't pass feature gates, so for a v1.35/v1.36
+node image the installer edits the nodes after creation: `--feature-gates=PodCertificateRequest=true,ClusterTrustBundle=true,ClusterTrustBundleProjection=true`
+on kube-apiserver, kube-controller-manager and kube-scheduler (static pod manifests),
+`--runtime-config=certificates.k8s.io/v1beta1/podcertificaterequests=true,certificates.k8s.io/v1beta1/clustertrustbundles=true`
+on kube-apiserver, and `featureGates: {PodCertificateRequest: true, ClusterTrustBundleProjection: true}`
+in every kubelet's config, then waits for the API server to serve `podcertificaterequests`.
+
 `auto` (default) picks `local` with `--create-cluster` or when the current context is a
 `container cluster`, otherwise `datacenter`. Profiles `local-container` and `datacenter`
 set `ALL=true` plus the matching cluster settings.
