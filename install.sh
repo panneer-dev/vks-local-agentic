@@ -14,7 +14,7 @@ set -Eeuo pipefail
 # ----------------------------- pinned versions -------------------------------
 # Override any of these through the environment, e.g. KAGENT_VERSION=1.0.2 ./install.sh
 # Checked against upstream docs on 2026-12-05.
-INSTALLER_REV="2026-12-12.4"   # bumped on every change; printed at start and by 'agentpocctl version'
+INSTALLER_REV="2026-12-12.5"   # bumped on every change; printed at start and by 'agentpocctl version'
 : "${KAGENT_VERSION:=1.0.1}"                 # kagent CLI + charts (kagent.dev/docs/kagent/latest/setup/installation)
 : "${NODE_IMAGE:=docker.io/kindest/node:v1.37.0}" # `container cluster` defaults to v1.35.x; kagent 1.0 / Substrate 1.0 need 1.37+
 : "${MIN_CONTAINER_VERSION:=1.7.1}"          # apple/container with the `container cluster` command (renamed from `k8s`)
@@ -69,6 +69,9 @@ REGISTRY_NAME="kagent-registry"
 CNI_MANIFEST=""            # your own CNI manifest for --create-cluster (overrides --cni)
 REGISTRY_PORT="5001"
 MIRROR_IMAGES=""
+KAGENT_IMAGE_REGISTRY=""   # kagent chart global.imageRegistry; "local" = the local registry as the nodes reach
+                           # it (<ip>:5000). Used for nodes without internet: atelet pulls the agent image
+                           # itself, so it must come from a registry the nodes reach (kagent air-gap guide)
 INSTALL_KAGENT=true
 PROVIDER="auto"            # auto | local | openai | anthropic
 LLM="none"                 # none | host | cluster | external
@@ -174,7 +177,7 @@ STORAGE_CLASS STORAGE STORAGE_DEFAULT BLOCK_CLASS FILE_CLASS NFS_SERVER NFS_SHAR
 NFS_CONTROLLER_REPLICAS VALUES_CSI_NFS HOSTPATH_CSI_VERSION SNAPSHOTTER_VERSION CSI_NFS_CHART_VERSION
 GATEWAY_BACKEND_FILE EXTRA_PROVIDERS ANTHROPIC_MODEL OPENAI_MODEL ANTHROPIC_AUTH ANTHROPIC_KEY_VOLUME BROKER_IMAGE BROKER_REPLICAS
 ANTHROPIC_FEDERATION_RULE_ID ANTHROPIC_ORGANIZATION_ID ANTHROPIC_SERVICE_ACCOUNT_ID ANTHROPIC_WORKSPACE_ID EGRESS_LOCKDOWN LOCKDOWN_NAMESPACES TRACING TRACING_BACKEND OTLP_ENDPOINT COLLECTOR_CONFIG_FILE
-CERT_MANAGER TRUST_MANAGER PKI ADDONS RENDER_DIR ALL CLUSTER_PROFILE PREFETCH_IMAGES API_TUNNEL API_TUNNEL_PORT GVISOR_STAGE LLM_EGRESS LLM_EGRESS_HOSTS
+CERT_MANAGER TRUST_MANAGER PKI ADDONS RENDER_DIR ALL CLUSTER_PROFILE PREFETCH_IMAGES API_TUNNEL API_TUNNEL_PORT GVISOR_STAGE LLM_EGRESS LLM_EGRESS_HOSTS KAGENT_IMAGE_REGISTRY
 MONITORING MONITORING_NS PROMETHEUS GRAFANA PROMETHEUS_RETENTION PROMETHEUS_STORAGE_SIZE PROMETHEUS_MEMORY_LIMIT
 GRAFANA_REPLICAS VALUES_PROMETHEUS VALUES_MONITORING_GRAFANA PROMETHEUS_CHART_VERSION
 WORKERPOOL_REPLICAS GATEWAY_REPLICAS COLLECTOR_REPLICAS OLLAMA_REPLICAS OLLAMA_CPU OLLAMA_MEMORY
@@ -297,6 +300,10 @@ EVERYTHING
                            the provider hostnames, so Agent Gateway's calls leave via the laptop.
                            TLS stays end to end. auto: local profile with --prefetch-images on
   --llm-egress-host H      extra hostname for the relay (repeatable)
+  --kagent-image-registry R
+                           kagent chart global.imageRegistry (kagent's air-gap setting). "local":
+                           the local registry as the nodes reach it. With --prefetch-images on, the
+                           installer copies kagent's and the agents' images there and sets "local"
   --gvisor-stage auto|on|off
                            copy the gVisor release atelet needs into the cluster's object store
                            and point SandboxConfig gvisor-default at it (kagent's air-gap steps).
@@ -544,6 +551,7 @@ parse_args() {
       --api-tunnel-port) API_TUNNEL_PORT="$2"; shift;;
       --gvisor-stage) GVISOR_STAGE="$2"; shift;;
       --llm-egress) LLM_EGRESS="$2"; shift;;
+      --kagent-image-registry) KAGENT_IMAGE_REGISTRY="$2"; shift;;
       --llm-egress-host) LLM_EGRESS_HOSTS="${LLM_EGRESS_HOSTS:+$LLM_EGRESS_HOSTS }$2"; shift;;
       --monitoring) MONITORING=true;;
       --monitoring-ns) MONITORING=true; MONITORING_NS="$2"; shift;;
@@ -1145,6 +1153,23 @@ node_import_image() { # node_import_image <ref>
   rm -f "$tar"
 }
 
+# The local registry container's IP on the vmnet network (what the nodes dial).
+# container 1.x reports networks[].ipv4Address ("192.168.64.5/24"), 0.x networks[].address;
+# right after `run -d` the address can still be empty, so retry for a bit.
+registry_ip() {
+  local i insp ip=""
+  $DRY_RUN && { echo "192.168.64.10"; return 0; }
+  for i in $(seq 1 20); do
+    insp=$(container inspect "$REGISTRY_NAME" 2>/dev/null || true)
+    ip=$(printf '%s' "$insp" | json_ipv4 ipv4Address)
+    [ -n "$ip" ] || ip=$(printf '%s' "$insp" | json_ipv4 address)
+    [ -n "$ip" ] || ip=$(printf '%s' "$insp" | json_ipv4 ipv4)
+    [ -n "$ip" ] && break
+    sleep 1
+  done
+  echo "$ip"
+}
+
 setup_registry() {
   local reg_ip="" endpoint aliases
   if [ "$REGISTRY_MODE" = "external" ]; then
@@ -1158,20 +1183,7 @@ setup_registry() {
     else
       run container run -d --name "$REGISTRY_NAME" -p "127.0.0.1:${REGISTRY_PORT}:5000" "$REGISTRY_IMAGE" >/dev/null
     fi
-    # container 1.x reports networks[].ipv4Address ("192.168.64.5/24"), 0.x networks[].address;
-    # right after `run -d` the address can still be empty, so retry for a bit.
-    local i insp
-    if ! $DRY_RUN; then
-      for i in $(seq 1 20); do
-        insp=$(container inspect "$REGISTRY_NAME" 2>/dev/null || true)
-        reg_ip=$(printf '%s' "$insp" | json_ipv4 ipv4Address)
-        [ -n "$reg_ip" ] || reg_ip=$(printf '%s' "$insp" | json_ipv4 address)
-        [ -n "$reg_ip" ] || reg_ip=$(printf '%s' "$insp" | json_ipv4 ipv4)
-        [ -n "$reg_ip" ] && break
-        sleep 1
-      done
-    fi
-    $DRY_RUN && reg_ip="192.168.64.10"
+    reg_ip=$(registry_ip)
     [ -n "$reg_ip" ] || { warn "could not read the registry container's IP; nodes can't be wired to it (container inspect kagent-registry shows its networks)"; return 0; }
     endpoint="${reg_ip}:5000"; aliases="localhost:${REGISTRY_PORT} ${reg_ip}:5000 ${REGISTRY_NAME}:5000"
     ok "registry running at ${endpoint} (push from the Mac to localhost:${REGISTRY_PORT})"
@@ -2142,6 +2154,9 @@ atelet_images() {
     kubectl get agents.kagent.dev -A -o jsonpath='{..workloadImage}' 2>/dev/null
     echo
     kubectl get actortemplates -A -o jsonpath='{..image}' 2>/dev/null
+    echo
+    # kagent's own images: global.imageRegistry moves them to the mirror as well
+    kubectl get pods -n "$KAGENT_NS" -o jsonpath='{..image}' 2>/dev/null
   } | tr ' ' '\n' | grep -E '.+/.+' | grep -vE "^(localhost:${REGISTRY_PORT}|[0-9.]+:5000)/" | sort -u || true
 }
 mirror_images() {
@@ -2153,9 +2168,14 @@ mirror_images() {
   have python3 || die "mirror-images needs python3"
   curl -fsS -m 5 "http://${dest}/v2/" >/dev/null 2>&1 || die "the local registry isn't answering on ${dest} (./agentpocctl install starts it)"
   # shellcheck disable=SC2086
-  python3 "$SCRIPT_DIR/components/image-mirror/image_mirror.py" --dest "$dest" $imgs | while read -r src _ dst; do
-    ok "${src} -> ${dst}"
-  done
+  if python3 "$SCRIPT_DIR/components/image-mirror/image_mirror.py" --dest "$dest" $imgs > "$STATE_DIR/mirror-images.out"; then
+    while read -r src _ dst; do ok "${src} -> ${dst}"; done < "$STATE_DIR/mirror-images.out"
+    touch "$STATE_DIR/kagent-mirrored"
+  else
+    while read -r src _ dst; do ok "${src} -> ${dst}"; done < "$STATE_DIR/mirror-images.out"
+    warn "some images could not be copied (see above); agents using them won't start on nodes without internet"
+    return 1
+  fi
 }
 
 # ----------------------------- nodes without internet ------------------------
@@ -2739,6 +2759,13 @@ install_kagent() {
   if $TRACING; then
     kagent_tracing_values > "$STATE_DIR/kagent-tracing-values.yaml"
     files="\"$STATE_DIR/kagent-tracing-values.yaml\""
+  fi
+  if [ -n "$KAGENT_IMAGE_REGISTRY" ]; then
+    local kreg="$KAGENT_IMAGE_REGISTRY" rip
+    if [ "$kreg" = local ]; then rip=$(registry_ip); [ -n "$rip" ] || die "--kagent-image-registry local: the local registry isn't running"; kreg="${rip}:5000"; fi
+    printf 'global:\n  imageRegistry: "%s"\n' "$kreg" > "$STATE_DIR/kagent-registry-values.yaml"
+    files="${files:+$files, }\"$STATE_DIR/kagent-registry-values.yaml\""
+    ok "kagent images (agent runtime included) from ${kreg}"
   fi
   if [ -n "$VALUES_KAGENT" ]; then   # last file wins, so the user's values go last
     [ -f "$VALUES_KAGENT" ] || die "kagent values file not found: $VALUES_KAGENT"
@@ -3613,10 +3640,23 @@ main() {
     external) install_llm_external; verify_llm;;
   esac
   $AGENTGATEWAY && install_agentgateway
+  # Images were copied to the local registry by an earlier run: install kagent from there.
+  if [ -z "$KAGENT_IMAGE_REGISTRY" ] && [ "$CLUSTER_PROFILE" = local ] && [ "$PREFETCH_IMAGES" = on ] \
+     && [ "$REGISTRY_MODE" = local ] && [ -f "$STATE_DIR/kagent-mirrored" ]; then KAGENT_IMAGE_REGISTRY=local; fi
   if $INSTALL_KAGENT; then install_kagent; fi
   if $INSTALL_KAGENT || have_kagent_api; then configure_kagent_model; fi
   if [ "$CLUSTER_PROFILE" = local ] && { [ "$LLM_EGRESS" = on ] || { [ "$LLM_EGRESS" = auto ] && [ "$PREFETCH_IMAGES" = on ]; }; }; then
     [ -n "$(llm_egress_hosts)" ] && llm_egress_start
+  fi
+  # Nodes without internet: atelet pulls the agent image itself (not via the kubelet/shared
+  # store). Copy kagent's and the agents' images into the local registry, then reinstall
+  # kagent with global.imageRegistry pointing at it (kagent's air-gap guide).
+  if $INSTALL_KAGENT && [ "$CLUSTER_PROFILE" = local ] && [ "$PREFETCH_IMAGES" = on ] && [ "$REGISTRY_MODE" = local ]; then
+    if [ "$KAGENT_IMAGE_REGISTRY" = local ]; then
+      mirror_images || true       # new agents/versions since the last run
+    elif [ -z "$KAGENT_IMAGE_REGISTRY" ] && mirror_images; then
+      KAGENT_IMAGE_REGISTRY=local; install_kagent; configure_kagent_model
+    fi
   fi
   if $INSTALL_KAGENT && { [ "$GVISOR_STAGE" = on ] || { [ "$GVISOR_STAGE" = auto ] && [ "$PREFETCH_IMAGES" = on ]; }; }; then
     stage_gvisor_assets
