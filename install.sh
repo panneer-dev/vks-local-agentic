@@ -14,7 +14,7 @@ set -Eeuo pipefail
 # ----------------------------- pinned versions -------------------------------
 # Override any of these through the environment, e.g. KAGENT_VERSION=1.0.2 ./install.sh
 # Checked against upstream docs on 2026-12-05.
-INSTALLER_REV="2026-12-12.2"   # bumped on every change; printed at start and by 'agentpocctl version'
+INSTALLER_REV="2026-12-12.3"   # bumped on every change; printed at start and by 'agentpocctl version'
 : "${KAGENT_VERSION:=1.0.1}"                 # kagent CLI + charts (kagent.dev/docs/kagent/latest/setup/installation)
 : "${NODE_IMAGE:=docker.io/kindest/node:v1.37.0}" # `container cluster` defaults to v1.35.x; kagent 1.0 / Substrate 1.0 need 1.37+
 : "${MIN_CONTAINER_VERSION:=1.7.1}"          # apple/container with the `container cluster` command (renamed from `k8s`)
@@ -64,6 +64,7 @@ REGISTRY_URL=""            # external: host:port of a plain-HTTP registry the no
 REGISTRY_NAME="kagent-registry"
 CNI_MANIFEST=""            # your own CNI manifest for --create-cluster (overrides --cni)
 REGISTRY_PORT="5001"
+MIRROR_IMAGES=""
 INSTALL_KAGENT=true
 PROVIDER="auto"            # auto | local | openai | anthropic
 LLM="none"                 # none | host | cluster | external
@@ -239,6 +240,10 @@ COMMANDS
   api-tunnel [start|stop|status]
                    run/stop the localhost API forwarder for the local cluster (survives the
                    installer; restart it after a reboot) and point the kubeconfig at it
+  mirror-images [IMG...]
+                   nodes without internet: copy images atelet pulls itself (agent workload,
+                   sandbox pause image; default: read from the cluster) byte-for-byte into
+                   the local registry, digests unchanged
   gvisor-assets    nodes without internet: download Substrate's gVisor release on the Mac, put
                    it in the cluster's object store (RustFS) and point SandboxConfig at it
   node-images      pull on the Mac every image a pod can't pull and restart those pods
@@ -510,6 +515,7 @@ parse_args() {
   if [ $# -gt 0 ]; then
     case "$1" in
       install|preflight|models|verify|verify-storage|wif-info|node-images|gvisor-assets) CMD="$1"; shift;;
+      mirror-images) CMD="mirror-images"; shift; MIRROR_IMAGES="$*"; set --;;
       api-tunnel) CMD="api-tunnel"; shift; TUNNEL_ACTION="${1:-start}"; [ $# -eq 0 ] || shift;;
       check-images) CMD="check-images"; shift; CHECK_IMAGES="$*"; set --;;
       push-image) CMD="push-image"; shift; PUSH_IMAGE="${1:-}"; [ -n "$PUSH_IMAGE" ] || die "push-image needs an image"; shift;;
@@ -2049,6 +2055,33 @@ stage_gvisor_assets() {
   ok "gVisor served from s3://ate-snapshots (SandboxConfig gvisor-default patched, atelet restarted). A substrate chart upgrade resets this: rerun './agentpocctl gvisor-assets'"
 }
 
+# ----------------------------- images atelet pulls itself --------------------
+# atelet (Agent Substrate) pulls the agent's workload image and the sandbox pause image on
+# its own, not through the kubelet, so neither the shared image store nor the prefetch
+# watcher reach it ("Image cache miss" + "dial tcp ...:443: i/o timeout" on the Mac).
+# Copy them unchanged (same digests) into the local registry the nodes can reach.
+atelet_images() {
+  { kubectl get sandboxconfigs -o jsonpath='{..pauseImage}' 2>/dev/null
+    echo
+    kubectl get agents.kagent.dev -A -o jsonpath='{..workloadImage}' 2>/dev/null
+    echo
+    kubectl get actortemplates -A -o jsonpath='{..image}' 2>/dev/null
+  } | tr ' ' '\n' | grep -E '.+/.+' | grep -vE "^(localhost:${REGISTRY_PORT}|[0-9.]+:5000)/" | sort -u || true
+}
+mirror_images() {
+  local imgs="$*" dest="127.0.0.1:${REGISTRY_PORT}"
+  [ -n "$imgs" ] || imgs=$(atelet_images)
+  [ -n "$imgs" ] || { warn "no images to mirror (no Agents/ActorTemplates/SandboxConfigs found)"; return 0; }
+  log "Copying images atelet pulls into the local registry (${dest}, digests unchanged)"
+  if $DRY_RUN; then echo "  [dry-run] image_mirror.py --dest ${dest} $(echo $imgs)"; return 0; fi
+  have python3 || die "mirror-images needs python3"
+  curl -fsS -m 5 "http://${dest}/v2/" >/dev/null 2>&1 || die "the local registry isn't answering on ${dest} (./agentpocctl install starts it)"
+  # shellcheck disable=SC2086
+  python3 "$SCRIPT_DIR/components/image-mirror/image_mirror.py" --dest "$dest" $imgs | while read -r src _ dst; do
+    ok "${src} -> ${dst}"
+  done
+}
+
 # ----------------------------- nodes without internet ------------------------
 # On a locked-down laptop the node VMs may reach nothing outside the Mac, while the Mac
 # itself can pull images. With the shared image store, nodes use images from the Mac's
@@ -3464,6 +3497,7 @@ main() {
                   *) die "api-tunnel start|stop|status";;
                 esac; return;;
     gvisor-assets) stage_gvisor_assets; return;;
+    mirror-images) mirror_images ${MIRROR_IMAGES:-}; return;;
     node-images) PREFETCH_IMAGES=on; have container || die "node-images needs Apple's container CLI"
                  mkdir -p "$STATE_DIR"; rm -f "$STATE_DIR/prefetch-failed"
                  log "Pulling on the Mac the images pods can't pull"; prefetch_pass; ok "done"; return;;
