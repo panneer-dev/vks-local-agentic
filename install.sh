@@ -14,7 +14,7 @@ set -Eeuo pipefail
 # ----------------------------- pinned versions -------------------------------
 # Override any of these through the environment, e.g. KAGENT_VERSION=1.0.2 ./install.sh
 # Checked against upstream docs on 2026-12-05.
-INSTALLER_REV="2026-12-12.5"   # bumped on every change; printed at start and by 'agentpocctl version'
+INSTALLER_REV="2026-12-12.6"   # bumped on every change; printed at start and by 'agentpocctl version'
 : "${KAGENT_VERSION:=1.0.1}"                 # kagent CLI + charts (kagent.dev/docs/kagent/latest/setup/installation)
 : "${NODE_IMAGE:=docker.io/kindest/node:v1.37.0}" # `container cluster` defaults to v1.35.x; kagent 1.0 / Substrate 1.0 need 1.37+
 : "${MIN_CONTAINER_VERSION:=1.7.1}"          # apple/container with the `container cluster` command (renamed from `k8s`)
@@ -2083,6 +2083,34 @@ stage_gvisor_assets() {
   ok "gVisor served from s3://ate-snapshots (SandboxConfig gvisor-default patched, atelet restarted). A substrate chart upgrade resets this: rerun './agentpocctl gvisor-assets'"
 }
 
+# 'kagent install' (re)applies the Substrate chart, which resets SandboxConfig gvisor-default
+# to the gs:// URLs, and then waits for the kagent-default worker, whose sandbox runtime
+# can't download gVisor offline ("SandboxRuntimeSyncFailed ... object-store plugin rejected
+# the request", seen on the Mac). So while kagent installs, re-point it whenever it shows gs://.
+GVISOR_WATCH_PID=""
+gvisor_stage_wanted() { [ "$GVISOR_STAGE" = on ] || { [ "$GVISOR_STAGE" = auto ] && [ "$PREFETCH_IMAGES" = on ]; }; }
+gvisor_default_is_remote() {
+  kubectl get sandboxconfig gvisor-default -o json 2>/dev/null | ARCH="${TARGET_ARCH:-arm64}" python3 -c '
+import json, os, sys
+s = json.load(sys.stdin)["spec"]
+v = [x for x in s["versions"] if x["name"] == s["defaultVersion"]][0]
+url = v.get("assets", {}).get(os.environ["ARCH"], {}).get("gvisor", {}).get("url", "")
+sys.exit(0 if url.startswith(("gs://", "https://")) else 1)' 2>/dev/null
+}
+gvisor_watch_start() {
+  gvisor_stage_wanted && ! $DRY_RUN && have python3 || return 0
+  detect_target_arch
+  ( trap - ERR; set +e
+    while true; do
+      if gvisor_default_is_remote; then stage_gvisor_assets; fi
+      sleep 10
+    done ) &
+  GVISOR_WATCH_PID=$!
+  trap 'prefetch_watch_stop; gvisor_watch_stop' EXIT
+  ok "watching SandboxConfig gvisor-default: the gVisor release is served from the cluster's object store"
+}
+gvisor_watch_stop() { [ -z "$GVISOR_WATCH_PID" ] || { kill "$GVISOR_WATCH_PID" 2>/dev/null || true; GVISOR_WATCH_PID=""; }; }
+
 # ----------------------------- hosted model APIs through the Mac -------------
 # Nodes without internet can't reach api.anthropic.com & co., the Mac can. CoreDNS answers
 # those names with the Mac's vmnet IP, where a TLS passthrough relay (SNI allow list)
@@ -2321,7 +2349,7 @@ prefetch_watch_start() {
   mkdir -p "$STATE_DIR"; rm -f "$STATE_DIR/prefetch-failed"
   ( trap - ERR; set +e; while true; do prefetch_pass; sleep 10; done ) &
   PREFETCH_PID=$!
-  trap 'prefetch_watch_stop' EXIT
+  trap 'prefetch_watch_stop; gvisor_watch_stop' EXIT
   ok "watching for pods that can't pull images (pulled on the Mac instead)"
 }
 prefetch_watch_stop() { [ -z "$PREFETCH_PID" ] || { kill "$PREFETCH_PID" 2>/dev/null || true; PREFETCH_PID=""; }; }
@@ -3643,7 +3671,7 @@ main() {
   # Images were copied to the local registry by an earlier run: install kagent from there.
   if [ -z "$KAGENT_IMAGE_REGISTRY" ] && [ "$CLUSTER_PROFILE" = local ] && [ "$PREFETCH_IMAGES" = on ] \
      && [ "$REGISTRY_MODE" = local ] && [ -f "$STATE_DIR/kagent-mirrored" ]; then KAGENT_IMAGE_REGISTRY=local; fi
-  if $INSTALL_KAGENT; then install_kagent; fi
+  if $INSTALL_KAGENT; then gvisor_watch_start; install_kagent; fi
   if $INSTALL_KAGENT || have_kagent_api; then configure_kagent_model; fi
   if [ "$CLUSTER_PROFILE" = local ] && { [ "$LLM_EGRESS" = on ] || { [ "$LLM_EGRESS" = auto ] && [ "$PREFETCH_IMAGES" = on ]; }; }; then
     [ -n "$(llm_egress_hosts)" ] && llm_egress_start
@@ -3658,7 +3686,8 @@ main() {
       KAGENT_IMAGE_REGISTRY=local; install_kagent; configure_kagent_model
     fi
   fi
-  if $INSTALL_KAGENT && { [ "$GVISOR_STAGE" = on ] || { [ "$GVISOR_STAGE" = auto ] && [ "$PREFETCH_IMAGES" = on ]; }; }; then
+  gvisor_watch_stop
+  if $INSTALL_KAGENT && gvisor_stage_wanted && gvisor_default_is_remote; then
     stage_gvisor_assets
   fi
   if $AGENTGATEWAY; then add_extra_providers; fi
