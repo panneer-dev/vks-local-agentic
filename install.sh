@@ -14,7 +14,7 @@ set -Eeuo pipefail
 # ----------------------------- pinned versions -------------------------------
 # Override any of these through the environment, e.g. KAGENT_VERSION=1.0.2 ./install.sh
 # Checked against upstream docs on 2026-12-05.
-INSTALLER_REV="2026-12-11.8"   # bumped on every change; printed at start and by 'agentpocctl version'
+INSTALLER_REV="2026-12-12.1"   # bumped on every change; printed at start and by 'agentpocctl version'
 : "${KAGENT_VERSION:=1.0.1}"                 # kagent CLI + charts (kagent.dev/docs/kagent/latest/setup/installation)
 : "${NODE_IMAGE:=docker.io/kindest/node:v1.37.0}" # `container cluster` defaults to v1.35.x; kagent 1.0 / Substrate 1.0 need 1.37+
 : "${MIN_CONTAINER_VERSION:=1.7.1}"          # apple/container with the `container cluster` command (renamed from `k8s`)
@@ -1892,7 +1892,18 @@ private_range_of() {
 }
 
 apply_egress_lockdown() {
-  [ "$EGRESS_LOCKDOWN" = "on" ] || { warn "egress lockdown off: pods could bypass Agent Gateway"; return 0; }
+  if [ "$EGRESS_LOCKDOWN" != "on" ]; then
+    # Off also removes what an earlier run with the lockdown created (NetworkPolicies and
+    # Cilium policies labelled part-of=kagent-local). Substrate's own policies stay.
+    if ! $DRY_RUN; then
+      kubectl delete networkpolicy -A -l app.kubernetes.io/part-of=kagent-local --ignore-not-found 2>/dev/null | sed 's/^/  /' || true
+      if kubectl get crd ciliumnetworkpolicies.cilium.io >/dev/null 2>&1; then
+        kubectl delete ciliumnetworkpolicy -A -l app.kubernetes.io/part-of=kagent-local --ignore-not-found 2>/dev/null | sed 's/^/  /' || true
+      fi
+    fi
+    warn "egress lockdown off: no installer network policies; sandboxed agents still leave only through Substrate's egress, other kagent pods could bypass Agent Gateway"
+    return 0
+  fi
   log "NetworkPolicies: models only through Agent Gateway"
   local host_ip="" host_range="" ns apis="" a cidr blocks=""
   host_ip="$LLM_DIRECT_IP"
