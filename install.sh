@@ -14,7 +14,7 @@ set -Eeuo pipefail
 # ----------------------------- pinned versions -------------------------------
 # Override any of these through the environment, e.g. KAGENT_VERSION=1.0.2 ./install.sh
 # Checked against upstream docs on 2026-12-05.
-INSTALLER_REV="2026-12-11.6"   # bumped on every change; printed at start and by 'agentpocctl version'
+INSTALLER_REV="2026-12-12.2"   # bumped on every change; printed at start and by 'agentpocctl version'
 : "${KAGENT_VERSION:=1.0.1}"                 # kagent CLI + charts (kagent.dev/docs/kagent/latest/setup/installation)
 : "${NODE_IMAGE:=docker.io/kindest/node:v1.37.0}" # `container cluster` defaults to v1.35.x; kagent 1.0 / Substrate 1.0 need 1.37+
 : "${MIN_CONTAINER_VERSION:=1.7.1}"          # apple/container with the `container cluster` command (renamed from `k8s`)
@@ -45,6 +45,8 @@ API_TUNNEL="auto"          # auto | on | off: kubectl reaches the local cluster'
                            # 127.0.0.1:API_TUNNEL_PORT (container exec, not the VPN-affected route to
                            # the node IP). auto = on for the local profile when the node IP is unreachable
 API_TUNNEL_PORT="16443"
+GVISOR_STAGE="auto"        # auto | on | off: copy Substrate's gVisor release into the in-cluster object store
+                           # (nodes without internet can't download it); auto = when PREFETCH_IMAGES is on
 PREFETCH_IMAGES="auto"     # auto | on | off: pull every image on the Mac so nodes without internet run them
                            # (shared image store). auto = on for the local profile with the shared image store
 CREATE_CLUSTER=false
@@ -167,7 +169,7 @@ STORAGE_CLASS STORAGE STORAGE_DEFAULT BLOCK_CLASS FILE_CLASS NFS_SERVER NFS_SHAR
 NFS_CONTROLLER_REPLICAS VALUES_CSI_NFS HOSTPATH_CSI_VERSION SNAPSHOTTER_VERSION CSI_NFS_CHART_VERSION
 GATEWAY_BACKEND_FILE EXTRA_PROVIDERS ANTHROPIC_MODEL OPENAI_MODEL ANTHROPIC_AUTH ANTHROPIC_KEY_VOLUME BROKER_IMAGE BROKER_REPLICAS
 ANTHROPIC_FEDERATION_RULE_ID ANTHROPIC_ORGANIZATION_ID ANTHROPIC_SERVICE_ACCOUNT_ID ANTHROPIC_WORKSPACE_ID EGRESS_LOCKDOWN LOCKDOWN_NAMESPACES TRACING TRACING_BACKEND OTLP_ENDPOINT COLLECTOR_CONFIG_FILE
-CERT_MANAGER TRUST_MANAGER PKI ADDONS RENDER_DIR ALL CLUSTER_PROFILE PREFETCH_IMAGES API_TUNNEL API_TUNNEL_PORT
+CERT_MANAGER TRUST_MANAGER PKI ADDONS RENDER_DIR ALL CLUSTER_PROFILE PREFETCH_IMAGES API_TUNNEL API_TUNNEL_PORT GVISOR_STAGE
 MONITORING MONITORING_NS PROMETHEUS GRAFANA PROMETHEUS_RETENTION PROMETHEUS_STORAGE_SIZE PROMETHEUS_MEMORY_LIMIT
 GRAFANA_REPLICAS VALUES_PROMETHEUS VALUES_MONITORING_GRAFANA PROMETHEUS_CHART_VERSION
 WORKERPOOL_REPLICAS GATEWAY_REPLICAS COLLECTOR_REPLICAS OLLAMA_REPLICAS OLLAMA_CPU OLLAMA_MEMORY
@@ -237,6 +239,8 @@ COMMANDS
   api-tunnel [start|stop|status]
                    run/stop the localhost API forwarder for the local cluster (survives the
                    installer; restart it after a reboot) and point the kubeconfig at it
+  gvisor-assets    nodes without internet: download Substrate's gVisor release on the Mac, put
+                   it in the cluster's object store (RustFS) and point SandboxConfig at it
   node-images      pull on the Mac every image a pod can't pull and restart those pods
                    (nodes without internet; e.g. after deploying an example)
   preflight        only check the current kubecontext and print what is missing
@@ -276,6 +280,10 @@ EVERYTHING
                            entry is pointed at it (127.0.0.1 is in the API server certificate).
                            auto (default): on for the local profile when the node IP is unreachable
   --api-tunnel-port N      local port (default 16443)
+  --gvisor-stage auto|on|off
+                           copy the gVisor release atelet needs into the cluster's object store
+                           and point SandboxConfig gvisor-default at it (kagent's air-gap steps).
+                           auto (default): when --prefetch-images is on
   --prefetch-images auto|on|off
                            for nodes without internet (e.g. a locked-down laptop): pull every
                            image on the Mac and let the nodes use it through the shared image
@@ -501,7 +509,7 @@ parse_args() {
   done
   if [ $# -gt 0 ]; then
     case "$1" in
-      install|preflight|models|verify|verify-storage|wif-info|node-images) CMD="$1"; shift;;
+      install|preflight|models|verify|verify-storage|wif-info|node-images|gvisor-assets) CMD="$1"; shift;;
       api-tunnel) CMD="api-tunnel"; shift; TUNNEL_ACTION="${1:-start}"; [ $# -eq 0 ] || shift;;
       check-images) CMD="check-images"; shift; CHECK_IMAGES="$*"; set --;;
       push-image) CMD="push-image"; shift; PUSH_IMAGE="${1:-}"; [ -n "$PUSH_IMAGE" ] || die "push-image needs an image"; shift;;
@@ -515,6 +523,7 @@ parse_args() {
       --prefetch-images) PREFETCH_IMAGES="$2"; shift;;
       --api-tunnel) API_TUNNEL="$2"; shift;;
       --api-tunnel-port) API_TUNNEL_PORT="$2"; shift;;
+      --gvisor-stage) GVISOR_STAGE="$2"; shift;;
       --monitoring) MONITORING=true;;
       --monitoring-ns) MONITORING=true; MONITORING_NS="$2"; shift;;
       --prometheus) MONITORING=true; PROMETHEUS="$2"; shift;;
@@ -619,6 +628,7 @@ parse_args() {
   case "$CLUSTER_PROFILE" in auto|local|datacenter) ;; *) die "--cluster-profile must be auto|local|datacenter";; esac
   case "$PREFETCH_IMAGES" in auto|on|off) ;; *) die "--prefetch-images must be auto|on|off";; esac
   case "$API_TUNNEL" in auto|on|off) ;; *) die "--api-tunnel must be auto|on|off";; esac
+  case "$GVISOR_STAGE" in auto|on|off) ;; *) die "--gvisor-stage must be auto|on|off";; esac
   case "$API_TUNNEL_PORT" in ''|*[!0-9]*) die "--api-tunnel-port must be a port number";; esac
   case "$PROMETHEUS" in install|http://*|https://*) ;; *) die "--prometheus must be install or an http(s) URL";; esac
   case "$GRAFANA" in install|none) ;; *) die "GRAFANA must be install or none";; esac
@@ -1892,7 +1902,18 @@ private_range_of() {
 }
 
 apply_egress_lockdown() {
-  [ "$EGRESS_LOCKDOWN" = "on" ] || { warn "egress lockdown off: pods could bypass Agent Gateway"; return 0; }
+  if [ "$EGRESS_LOCKDOWN" != "on" ]; then
+    # Off also removes what an earlier run with the lockdown created (NetworkPolicies and
+    # Cilium policies labelled part-of=kagent-local). Substrate's own policies stay.
+    if ! $DRY_RUN; then
+      kubectl delete networkpolicy -A -l app.kubernetes.io/part-of=kagent-local --ignore-not-found 2>/dev/null | sed 's/^/  /' || true
+      if kubectl get crd ciliumnetworkpolicies.cilium.io >/dev/null 2>&1; then
+        kubectl delete ciliumnetworkpolicy -A -l app.kubernetes.io/part-of=kagent-local --ignore-not-found 2>/dev/null | sed 's/^/  /' || true
+      fi
+    fi
+    warn "egress lockdown off: no installer network policies; sandboxed agents still leave only through Substrate's egress, other kagent pods could bypass Agent Gateway"
+    return 0
+  fi
   log "NetworkPolicies: models only through Agent Gateway"
   local host_ip="" host_range="" ns apis="" a cidr blocks=""
   host_ip="$LLM_DIRECT_IP"
@@ -1987,6 +2008,45 @@ EOF
     warn "no Cilium found: the bundled kindnet may not enforce NetworkPolicy. './install.sh verify' shows"
     warn "whether direct paths are really blocked; if not, recreate the cluster with --cni cilium"
   fi
+}
+
+# ----------------------------- gVisor for nodes without internet -------------
+# atelet downloads gVisor from storage.googleapis.com (SandboxConfig gvisor-default) and
+# fails offline ("Object-store ... InvalidArgument", seen on the Mac). kagent's air-gap
+# guide: put the release in the bundled RustFS under s3://ate-snapshots/sandbox-assets/
+# gvisor/..., point the default version at it, disable the other versions, restart atelet.
+stage_gvisor_assets() {
+  log "gVisor release from the Mac into the cluster's object store (nodes have no internet)"
+  if $DRY_RUN; then
+    echo "  [dry-run] download the gvisor-default ${TARGET_ARCH:-arm64} tarball on the Mac, check sha256, upload to s3://ate-snapshots/sandbox-assets/gvisor/... via a RustFS port-forward"
+    echo "  [dry-run] kubectl patch sandboxconfig gvisor-default (s3:// URL, other versions Disabled); kubectl -n ate-system rollout restart ds/atelet"
+    return 0
+  fi
+  have python3 || { warn "gVisor staging needs python3 (xcode-select --install)"; return 0; }
+  kubectl get sandboxconfig gvisor-default >/dev/null 2>&1 || { warn "no SandboxConfig gvisor-default yet (is Agent Substrate installed?); skipping gVisor staging"; return 0; }
+  detect_target_arch
+  local dir="$STATE_DIR/gvisor" ak="" sk="" port=19000 pf patch env
+  mkdir -p "$dir"
+  kubectl get sandboxconfig gvisor-default -o json > "$dir/sandboxconfig.json"
+  # RustFS keys: from the Deployment's env (values or secret refs), else the chart defaults.
+  env=$(kubectl -n ate-system get deploy rustfs -o jsonpath='{range .spec.template.spec.containers[0].env[*]}{.name}={.value}{"\n"}{end}' 2>/dev/null || true)
+  ak=$(printf '%s\n' "$env" | grep -iE '^[A-Z_]*ACCESS_KEY=' | head -1 | cut -d= -f2-)
+  sk=$(printf '%s\n' "$env" | grep -iE '^[A-Z_]*SECRET_KEY=' | head -1 | cut -d= -f2-)
+  [ -n "$ak" ] || ak=rustfsadmin; [ -n "$sk" ] || sk=rustfsadmin
+  kubectl -n ate-system port-forward svc/rustfs "${port}:9000" >"$dir/port-forward.log" 2>&1 &
+  pf=$!
+  sleep 3
+  if ! patch=$(python3 "$SCRIPT_DIR/components/gvisor-stage/gvisor_stage.py" --config "$dir/sandboxconfig.json" \
+        --arch "${TARGET_ARCH:-arm64}" --cache "$dir" --endpoint "http://127.0.0.1:${port}" --access-key "$ak" --secret-key "$sk"); then
+    kill "$pf" 2>/dev/null || true
+    warn "gVisor staging failed (see above). Sandboxed agents stay at 'waiting for the ActorTemplate golden snapshot'"
+    return 0
+  fi
+  kill "$pf" 2>/dev/null || true
+  if [ "$patch" = "[]" ]; then ok "SandboxConfig gvisor-default already uses the object store"; return 0; fi
+  kubectl patch sandboxconfig gvisor-default --type=json -p "$patch" >/dev/null || { warn "could not patch SandboxConfig gvisor-default"; return 0; }
+  kubectl -n ate-system rollout restart ds/atelet >/dev/null 2>&1 || true
+  ok "gVisor served from s3://ate-snapshots (SandboxConfig gvisor-default patched, atelet restarted). A substrate chart upgrade resets this: rerun './agentpocctl gvisor-assets'"
 }
 
 # ----------------------------- nodes without internet ------------------------
@@ -2462,15 +2522,28 @@ install_pki_step_ca() {
 }
 
 # ----------------------------- kagent + Substrate ----------------------------
+# The Homebrew build of the kagent CLI (version shows git_commit "Homebrew") fails at
+# "failed to read Substrate chart defaults: invalid Helm values or chart input" (seen on
+# the Mac with 1.0.1), so use the official release binary from kagent.dev/install instead.
+KAGENT_BIN="${KAGENT_BIN:-kagent}"
+kagent_is_brew() { "$1" version 2>/dev/null | grep -q '"git_commit":"Homebrew"'; }
 ensure_kagent_cli() {
-  local want="$KAGENT_VERSION" have_v=""
-  if have kagent; then have_v=$(kagent version 2>/dev/null | grep -Eo 'v?[0-9]+\.[0-9]+\.[0-9]+[^ "]*' | head -1 || true); fi
-  if [ "${have_v#v}" != "$want" ]; then
+  local want="$KAGENT_VERSION" have_v="" c
+  if have "$KAGENT_BIN"; then have_v=$("$KAGENT_BIN" version 2>/dev/null | grep -Eo 'v?[0-9]+\.[0-9]+\.[0-9]+[^ "]*' | head -1 || true); fi
+  if [ "${have_v#v}" != "$want" ] || kagent_is_brew "$KAGENT_BIN"; then
+    kagent_is_brew "$KAGENT_BIN" && warn "the kagent CLI on PATH is the Homebrew build ($(command -v "$KAGENT_BIN")); it can't read the Substrate chart. Installing the official v${want} CLI"
     log "Installing kagent CLI v${want}"
     if $DRY_RUN; then echo "  [dry-run] curl -sL https://kagent.dev/install | bash -s -- --version v${want}"
     else curl -fsSL https://kagent.dev/install | bash -s -- --version "v${want}"; fi
   fi
-  ok "kagent CLI $(kagent version 2>/dev/null | head -1 || echo "v$want")"
+  if ! $DRY_RUN && kagent_is_brew "$KAGENT_BIN"; then
+    # The official installer may put it in a directory that comes after Homebrew on PATH.
+    for c in /usr/local/bin/kagent "$HOME/.local/bin/kagent" "$HOME/bin/kagent" "$HOME/.kagent/bin/kagent"; do
+      if [ -x "$c" ] && ! kagent_is_brew "$c"; then KAGENT_BIN="$c"; break; fi
+    done
+    kagent_is_brew "$KAGENT_BIN" && die "only the Homebrew kagent CLI was found, and it can't install Agent Substrate. Run 'brew uninstall kagent' and rerun (the installer then fetches the official CLI), or set KAGENT_BIN=/path/to/official/kagent"
+  fi
+  ok "kagent CLI $("$KAGENT_BIN" version 2>/dev/null | head -1 || echo "v$want") ($(command -v "$KAGENT_BIN" 2>/dev/null || echo "$KAGENT_BIN"))"
 }
 
 # Helm releases that are not "deployed", as "namespace/name status" lines.
@@ -2514,20 +2587,21 @@ explain_kagent_failure() {
   for ns in "$KAGENT_NS" ate-system; do
     for name in $(helm_list_all -n "$ns" -q); do
       printf '    %s/%s\n' "$ns" "$name"
-      helm history "$name" -n "$ns" --max 3 2>/dev/null | sed 's/^/      /'
+      helm history "$name" -n "$ns" --max 3 2>/dev/null | sed 's/^/      /' || true
     done
   done
   printf '    pods not running:\n'
   for ns in "$KAGENT_NS" ate-system; do
     kubectl get pods -n "$ns" --no-headers 2>/dev/null \
-      | awk -v ns="$ns" '$3 != "Running" && $3 != "Completed" {print "      [" ns "] " $0}'
+      | awk -v ns="$ns" '$3 != "Running" && $3 != "Completed" {print "      [" ns "] " $0}' || true
   done
   printf '    pod certificate requests not issued (Substrate/kagent need these):\n'
-  kubectl get podcertificaterequests -A --no-headers 2>/dev/null | grep -v -i issued | tail -n 8 | sed 's/^/      /'
+  # grep -v finds nothing when every request is issued (or there are none): not an error.
+  kubectl get podcertificaterequests -A --no-headers 2>/dev/null | { grep -v -i issued || echo "none"; } | tail -n 8 | sed 's/^/      /' || true
   printf '    recent warnings:\n'
   for ns in "$KAGENT_NS" ate-system; do
     kubectl get events -n "$ns" --field-selector type=Warning --sort-by=.lastTimestamp 2>/dev/null \
-      | tail -n 8 | sed "s/^/      [$ns] /"
+      | tail -n 8 | sed "s/^/      [$ns] /" || true
   done
 }
 
@@ -2571,7 +2645,7 @@ install_kagent() {
   # pointed at the gateway in configure_kagent_model.
   # shellcheck disable=SC2086
   if $DRY_RUN; then echo "  [dry-run] OPENAI_API_KEY=<placeholder> kagent $cfg_flag install"
-  elif ! OPENAI_API_KEY="$GATEWAY_CLIENT_KEY" kagent $cfg_flag install; then
+  elif ! OPENAI_API_KEY="$GATEWAY_CLIENT_KEY" "$KAGENT_BIN" $cfg_flag install; then
     explain_kagent_failure; die "kagent install failed (details above)"
   fi
 
@@ -3389,6 +3463,7 @@ main() {
                   status) if tunnel_running; then ok "running (pid $(cat "$TUNNEL_PID_FILE")) on 127.0.0.1:${API_TUNNEL_PORT}"; else warn "not running"; fi;;
                   *) die "api-tunnel start|stop|status";;
                 esac; return;;
+    gvisor-assets) stage_gvisor_assets; return;;
     node-images) PREFETCH_IMAGES=on; have container || die "node-images needs Apple's container CLI"
                  mkdir -p "$STATE_DIR"; rm -f "$STATE_DIR/prefetch-failed"
                  log "Pulling on the Mac the images pods can't pull"; prefetch_pass; ok "done"; return;;
@@ -3424,6 +3499,9 @@ main() {
   $AGENTGATEWAY && install_agentgateway
   if $INSTALL_KAGENT; then install_kagent; fi
   if $INSTALL_KAGENT || have_kagent_api; then configure_kagent_model; fi
+  if $INSTALL_KAGENT && { [ "$GVISOR_STAGE" = on ] || { [ "$GVISOR_STAGE" = auto ] && [ "$PREFETCH_IMAGES" = on ]; }; }; then
+    stage_gvisor_assets
+  fi
   if $AGENTGATEWAY; then add_extra_providers; fi
   apply_egress_lockdown
   run_addons
