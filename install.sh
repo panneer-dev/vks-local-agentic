@@ -14,7 +14,7 @@ set -Eeuo pipefail
 # ----------------------------- pinned versions -------------------------------
 # Override any of these through the environment, e.g. KAGENT_VERSION=1.0.2 ./install.sh
 # Checked against upstream docs on 2026-12-05.
-INSTALLER_REV="2026-12-12.6"   # bumped on every change; printed at start and by 'agentpocctl version'
+INSTALLER_REV="2026-12-12.7"   # bumped on every change; printed at start and by 'agentpocctl version'
 : "${KAGENT_VERSION:=1.0.1}"                 # kagent CLI + charts (kagent.dev/docs/kagent/latest/setup/installation)
 : "${NODE_IMAGE:=docker.io/kindest/node:v1.37.0}" # `container cluster` defaults to v1.35.x; kagent 1.0 / Substrate 1.0 need 1.37+
 : "${MIN_CONTAINER_VERSION:=1.7.1}"          # apple/container with the `container cluster` command (renamed from `k8s`)
@@ -2768,6 +2768,18 @@ explain_kagent_failure() {
 # only renames the owner to "before-first-apply"). Delete the object before every
 # 'kagent install': Helm recreates it, and configure_kagent_model re-points it afterwards.
 # Agents keep referencing it by name; the egress lockdown covers the moments in between.
+# Same Helm 4 server-side-apply conflict for SandboxConfig gvisor-default once the gVisor
+# staging patched it ("substrate" upgrade failed: "Apply failed with 2 conflicts: conflicts
+# with kubectl-patch", seen on the Mac). Delete it before 'kagent install' only when we
+# patched it; the chart recreates it and the gVisor watcher re-points it at the object store.
+release_sandboxconfig() {
+  kubectl get sandboxconfig gvisor-default -o jsonpath='{.metadata.managedFields[*].manager}' 2>/dev/null | grep -q 'kubectl' || return 0
+  if $DRY_RUN; then echo "  [dry-run] delete sandboxconfig gvisor-default (the substrate chart recreates it; gVisor is re-staged)"; return 0; fi
+  if kubectl delete sandboxconfig gvisor-default --wait=true >/dev/null; then
+    ok "SandboxConfig gvisor-default removed for the upgrade; the chart recreates it, then it is re-pointed at the object store"
+  else warn "could not delete SandboxConfig gvisor-default; the substrate upgrade may conflict"; fi
+}
+
 release_default_model_config() {
   local mc; mc=$(kres modelconfigs)
   kubectl -n "$KAGENT_NS" get "$mc" default-model-config >/dev/null 2>&1 || return 0
@@ -2781,6 +2793,7 @@ install_kagent() {
   ensure_kagent_cli
   $DRY_RUN || recover_pending_helm
   if have_kagent_api; then release_default_model_config; fi
+  release_sandboxconfig
   log "kagent ${KAGENT_VERSION} + Agent Substrate (via 'kagent install')"
   mkdir -p "$STATE_DIR"
   local cfg_flag="" cfg="$STATE_DIR/kagent-config.yaml" files=""
