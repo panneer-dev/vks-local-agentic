@@ -14,7 +14,7 @@ set -Eeuo pipefail
 # ----------------------------- pinned versions -------------------------------
 # Override any of these through the environment, e.g. KAGENT_VERSION=1.0.2 ./install.sh
 # Checked against upstream docs on 2026-12-05.
-INSTALLER_REV="2026-12-12.7"   # bumped on every change; printed at start and by 'agentpocctl version'
+INSTALLER_REV="2026-12-12.8"   # bumped on every change; printed at start and by 'agentpocctl version'
 : "${KAGENT_VERSION:=1.0.1}"                 # kagent CLI + charts (kagent.dev/docs/kagent/latest/setup/installation)
 : "${NODE_IMAGE:=docker.io/kindest/node:v1.37.0}" # `container cluster` defaults to v1.35.x; kagent 1.0 / Substrate 1.0 need 1.37+
 : "${MIN_CONTAINER_VERSION:=1.7.1}"          # apple/container with the `container cluster` command (renamed from `k8s`)
@@ -49,7 +49,10 @@ LLM_EGRESS="auto"          # auto | on | off: hosted model APIs (Anthropic, Open
                            # CoreDNS points them at a TLS passthrough relay on the Mac (nodes without
                            # internet); auto = on for the local profile when PREFETCH_IMAGES is on
 LLM_EGRESS_HOSTS=""        # extra API hostnames for the relay (space separated)
-GVISOR_STAGE="auto"        # auto | on | off: copy Substrate's gVisor release into the in-cluster object store
+EGRESS_RELAY_INFRA="storage.googleapis.com ghcr.io pkg-containers.githubusercontent.com"
+                           # with nodes offline (PREFETCH_IMAGES on) these go through the relay too:
+                           # atelet's gVisor download (GCS) and its own image pulls (ghcr.io + blobs)
+GVISOR_STAGE="off"         # auto | on | off: copy Substrate's gVisor release into the in-cluster object store
                            # (nodes without internet can't download it); auto = when PREFETCH_IMAGES is on
 PREFETCH_IMAGES="auto"     # auto | on | off: pull every image on the Mac so nodes without internet run them
                            # (shared image store). auto = on for the local profile with the shared image store
@@ -177,7 +180,7 @@ STORAGE_CLASS STORAGE STORAGE_DEFAULT BLOCK_CLASS FILE_CLASS NFS_SERVER NFS_SHAR
 NFS_CONTROLLER_REPLICAS VALUES_CSI_NFS HOSTPATH_CSI_VERSION SNAPSHOTTER_VERSION CSI_NFS_CHART_VERSION
 GATEWAY_BACKEND_FILE EXTRA_PROVIDERS ANTHROPIC_MODEL OPENAI_MODEL ANTHROPIC_AUTH ANTHROPIC_KEY_VOLUME BROKER_IMAGE BROKER_REPLICAS
 ANTHROPIC_FEDERATION_RULE_ID ANTHROPIC_ORGANIZATION_ID ANTHROPIC_SERVICE_ACCOUNT_ID ANTHROPIC_WORKSPACE_ID EGRESS_LOCKDOWN LOCKDOWN_NAMESPACES TRACING TRACING_BACKEND OTLP_ENDPOINT COLLECTOR_CONFIG_FILE
-CERT_MANAGER TRUST_MANAGER PKI ADDONS RENDER_DIR ALL CLUSTER_PROFILE PREFETCH_IMAGES API_TUNNEL API_TUNNEL_PORT GVISOR_STAGE LLM_EGRESS LLM_EGRESS_HOSTS KAGENT_IMAGE_REGISTRY
+CERT_MANAGER TRUST_MANAGER PKI ADDONS RENDER_DIR ALL CLUSTER_PROFILE PREFETCH_IMAGES API_TUNNEL API_TUNNEL_PORT GVISOR_STAGE LLM_EGRESS LLM_EGRESS_HOSTS EGRESS_RELAY_INFRA KAGENT_IMAGE_REGISTRY
 MONITORING MONITORING_NS PROMETHEUS GRAFANA PROMETHEUS_RETENTION PROMETHEUS_STORAGE_SIZE PROMETHEUS_MEMORY_LIMIT
 GRAFANA_REPLICAS VALUES_PROMETHEUS VALUES_MONITORING_GRAFANA PROMETHEUS_CHART_VERSION
 WORKERPOOL_REPLICAS GATEWAY_REPLICAS COLLECTOR_REPLICAS OLLAMA_REPLICAS OLLAMA_CPU OLLAMA_MEMORY
@@ -302,12 +305,13 @@ EVERYTHING
   --llm-egress-host H      extra hostname for the relay (repeatable)
   --kagent-image-registry R
                            kagent chart global.imageRegistry (kagent's air-gap setting). "local":
-                           the local registry as the nodes reach it. With --prefetch-images on, the
-                           installer copies kagent's and the agents' images there and sets "local"
+                           the local registry as the nodes reach it (run `mirror-images` first).
+                           Off by default: offline nodes fetch ghcr.io through the Mac relay
   --gvisor-stage auto|on|off
                            copy the gVisor release atelet needs into the cluster's object store
                            and point SandboxConfig gvisor-default at it (kagent's air-gap steps).
-                           auto (default): when --prefetch-images is on
+                           off (default): offline nodes fetch gVisor through the Mac relay instead,
+                           so nothing in the chart is patched. auto: when --prefetch-images is on
   --prefetch-images auto|on|off
                            for nodes without internet (e.g. a locked-down laptop): pull every
                            image on the Mac and let the nodes use it through the shared image
@@ -2088,7 +2092,9 @@ stage_gvisor_assets() {
 # can't download gVisor offline ("SandboxRuntimeSyncFailed ... object-store plugin rejected
 # the request", seen on the Mac). So while kagent installs, re-point it whenever it shows gs://.
 GVISOR_WATCH_PID=""
-gvisor_stage_wanted() { [ "$GVISOR_STAGE" = on ] || { [ "$GVISOR_STAGE" = auto ] && [ "$PREFETCH_IMAGES" = on ]; }; }
+# Off by default now that the relay reaches GCS: patching the SandboxConfig makes Helm 4's
+# server-side apply of the substrate chart conflict. "on" (or "auto") keeps the old way.
+gvisor_stage_wanted() { [ "$GVISOR_STAGE" = on ] || [ "$GVISOR_STAGE" = auto ]; }
 gvisor_default_is_remote() {
   kubectl get sandboxconfig gvisor-default -o json 2>/dev/null | ARCH="${TARGET_ARCH:-arm64}" python3 -c '
 import json, os, sys
@@ -2124,6 +2130,7 @@ llm_egress_hosts() {
     case "${p%%=*}" in anthropic) h="$h api.anthropic.com";; openai) h="$h api.openai.com";; esac
   done
   case "$LLM_URL" in https://*) p="${LLM_URL#https://}"; p="${p%%/*}"; h="$h ${p%%:*}";; esac
+  [ "$PREFETCH_IMAGES" = on ] && h="$h $EGRESS_RELAY_INFRA"
   echo $h $LLM_EGRESS_HOSTS | tr ' ' '\n' | sed '/^$/d' | sort -u | tr '\n' ' ' | sed 's/ $//'
 }
 # Corefile with our hosts block (between markers) right after "ready"; empty $2 removes it.
@@ -2141,14 +2148,26 @@ if hosts:
 print(json.dumps({"data": {"Corefile": cf}}))
 PY
 }
+# The same names in each node's /etc/hosts: containerd (kubelet pulls) and host-network
+# pods such as atelet resolve with the node's resolver, not CoreDNS.
+node_hosts_entries() { # node_hosts_entries <ip> "<hosts>" (empty removes)
+  is_apple_cluster || return 0
+  local node script
+  script="sed -i '/# kagent-local-egress\$/d' /etc/hosts 2>/dev/null || { grep -v '# kagent-local-egress\$' /etc/hosts > /tmp/h && cat /tmp/h > /etc/hosts; }"
+  for h in $2; do script="$script; echo '$1 $h # kagent-local-egress' >> /etc/hosts"; done
+  for node in $(kubectl get nodes -o jsonpath='{.items[*].metadata.name}' 2>/dev/null); do
+    container exec "$node" sh -c "$script" >/dev/null 2>&1 || warn "could not update /etc/hosts on ${node}"
+  done
+}
 llm_egress_start() {
   local hosts ip a
   hosts=$(llm_egress_hosts)
   [ -n "$hosts" ] || { warn "no hosted model API configured (--add-provider / --llm-url https / --llm-egress-host); nothing to relay"; return 0; }
-  log "Hosted model APIs through the Mac: ${hosts}"
+  log "Through the Mac (nodes have no internet): ${hosts}"
   if $DRY_RUN; then
     echo "  [dry-run] python3 components/llm-egress/llm_egress.py --listen <mac vmnet ip>:443 (background)"
     echo "  [dry-run] CoreDNS hosts block: ${hosts} -> <mac vmnet ip>"
+    echo "  [dry-run] each node's /etc/hosts: ${hosts} -> <mac vmnet ip> (for atelet on the host network)"
     return 0
   fi
   have python3 || die "the model API relay needs python3"
@@ -2162,12 +2181,13 @@ llm_egress_start() {
     llm_egress_running || die "the model API relay didn't start on ${ip}:443 (see $STATE_DIR/llm-egress.log)"
   fi
   coredns_llm_hosts "$ip" "$hosts"
+  node_hosts_entries "$ip" "$hosts"
   ok "${hosts} -> relay on the Mac ${ip}:443 (pid $(cat "$EGRESS_PID_FILE"), log $STATE_DIR/llm-egress.log); CoreDNS reloads within ~30s"
 }
 llm_egress_stop() {
   if llm_egress_running; then kill "$(cat "$EGRESS_PID_FILE")" 2>/dev/null || true; fi
   rm -f "$EGRESS_PID_FILE"
-  $DRY_RUN || coredns_llm_hosts "" ""
+  $DRY_RUN || { coredns_llm_hosts "" ""; node_hosts_entries "" ""; }
   ok "model API relay stopped and CoreDNS entries removed"
 }
 
@@ -2775,9 +2795,14 @@ explain_kagent_failure() {
 release_sandboxconfig() {
   kubectl get sandboxconfig gvisor-default -o jsonpath='{.metadata.managedFields[*].manager}' 2>/dev/null | grep -q 'kubectl' || return 0
   if $DRY_RUN; then echo "  [dry-run] delete sandboxconfig gvisor-default (the substrate chart recreates it; gVisor is re-staged)"; return 0; fi
-  if kubectl delete sandboxconfig gvisor-default --wait=true >/dev/null; then
-    ok "SandboxConfig gvisor-default removed for the upgrade; the chart recreates it, then it is re-pointed at the object store"
-  else warn "could not delete SandboxConfig gvisor-default; the substrate upgrade may conflict"; fi
+  kubectl delete sandboxconfig gvisor-default --wait=false >/dev/null 2>&1 || true
+  local i
+  for i in $(seq 1 30); do kubectl get sandboxconfig gvisor-default >/dev/null 2>&1 || break; sleep 2; done
+  if kubectl get sandboxconfig gvisor-default >/dev/null 2>&1; then
+    warn "SandboxConfig gvisor-default is still being deleted (finalizers: $(kubectl get sandboxconfig gvisor-default -o jsonpath='{.metadata.finalizers}' 2>/dev/null)); the substrate upgrade may fail until it is gone"
+  else
+    ok "SandboxConfig gvisor-default (patched by an earlier run) removed; the substrate chart recreates it"
+  fi
 }
 
 release_default_model_config() {
@@ -3681,24 +3706,14 @@ main() {
     external) install_llm_external; verify_llm;;
   esac
   $AGENTGATEWAY && install_agentgateway
-  # Images were copied to the local registry by an earlier run: install kagent from there.
-  if [ -z "$KAGENT_IMAGE_REGISTRY" ] && [ "$CLUSTER_PROFILE" = local ] && [ "$PREFETCH_IMAGES" = on ] \
-     && [ "$REGISTRY_MODE" = local ] && [ -f "$STATE_DIR/kagent-mirrored" ]; then KAGENT_IMAGE_REGISTRY=local; fi
+  # Nodes without internet: before kagent/Substrate start, send model APIs and what atelet
+  # fetches itself (gVisor from GCS, images from ghcr.io) out through the Mac. Nothing in
+  # the charts changes, so Helm upgrades don't conflict.
+  if [ "$CLUSTER_PROFILE" = local ] && { [ "$LLM_EGRESS" = on ] || { [ "$LLM_EGRESS" = auto ] && [ "$PREFETCH_IMAGES" = on ]; }; }; then
+    if [ -n "$(llm_egress_hosts)" ]; then llm_egress_start; fi
+  fi
   if $INSTALL_KAGENT; then gvisor_watch_start; install_kagent; fi
   if $INSTALL_KAGENT || have_kagent_api; then configure_kagent_model; fi
-  if [ "$CLUSTER_PROFILE" = local ] && { [ "$LLM_EGRESS" = on ] || { [ "$LLM_EGRESS" = auto ] && [ "$PREFETCH_IMAGES" = on ]; }; }; then
-    [ -n "$(llm_egress_hosts)" ] && llm_egress_start
-  fi
-  # Nodes without internet: atelet pulls the agent image itself (not via the kubelet/shared
-  # store). Copy kagent's and the agents' images into the local registry, then reinstall
-  # kagent with global.imageRegistry pointing at it (kagent's air-gap guide).
-  if $INSTALL_KAGENT && [ "$CLUSTER_PROFILE" = local ] && [ "$PREFETCH_IMAGES" = on ] && [ "$REGISTRY_MODE" = local ]; then
-    if [ "$KAGENT_IMAGE_REGISTRY" = local ]; then
-      mirror_images || true       # new agents/versions since the last run
-    elif [ -z "$KAGENT_IMAGE_REGISTRY" ] && mirror_images; then
-      KAGENT_IMAGE_REGISTRY=local; install_kagent; configure_kagent_model
-    fi
-  fi
   gvisor_watch_stop
   if $INSTALL_KAGENT && gvisor_stage_wanted && gvisor_default_is_remote; then
     stage_gvisor_assets
