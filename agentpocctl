@@ -47,6 +47,8 @@ COMMANDS
   push-image IMG           copy an image into the local registry
   api-tunnel [start|stop|status]  VPN breaks kubectl on the local cluster: forward 127.0.0.1:16443
                            to the API server through `container exec` and point kubectl at it
+  gvisor-assets            nodes without internet: copy Substrate's gVisor release into the
+                           cluster's object store and point SandboxConfig at it
   node-images              nodes without internet: pull on the Mac every image a pod can't
                            pull and restart those pods (e.g. after deploying an example)
   models                   list suggested local models
@@ -248,7 +250,7 @@ cmd_version() {
 }
 
 case "$CMD" in
-  install|preflight|verify|verify-storage|check-images|push-image|models|node-images|api-tunnel) installer "$CMD" "$@";;
+  install|preflight|verify|verify-storage|check-images|push-image|models|node-images|api-tunnel|gvisor-assets) installer "$CMD" "$@";;
   example|examples)
     case "${1:-list}" in
       list|ls) example_list;;
