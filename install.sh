@@ -14,7 +14,7 @@ set -Eeuo pipefail
 # ----------------------------- pinned versions -------------------------------
 # Override any of these through the environment, e.g. KAGENT_VERSION=1.0.2 ./install.sh
 # Checked against upstream docs on 2026-12-05.
-INSTALLER_REV="2026-12-12.8"   # bumped on every change; printed at start and by 'agentpocctl version'
+INSTALLER_REV="2026-12-14.1"   # bumped on every change; printed at start and by 'agentpocctl version'
 : "${KAGENT_VERSION:=1.0.1}"                 # kagent CLI + charts (kagent.dev/docs/kagent/latest/setup/installation)
 : "${NODE_IMAGE:=docker.io/kindest/node:v1.37.0}" # `container cluster` defaults to v1.35.x; kagent 1.0 / Substrate 1.0 need 1.37+
 : "${MIN_CONTAINER_VERSION:=1.7.1}"          # apple/container with the `container cluster` command (renamed from `k8s`)
@@ -250,10 +250,12 @@ COMMANDS
   api-tunnel [start|stop|status]
                    run/stop the localhost API forwarder for the local cluster (survives the
                    installer; restart it after a reboot) and point the kubeconfig at it
-  mirror-images [IMG...]
+  mirror-images [IMG...|--list]
                    nodes without internet: copy images atelet pulls itself (agent workload,
-                   sandbox pause image; default: read from the cluster) byte-for-byte into
-                   the local registry, digests unchanged
+                   built-in Harness images claude/codex/golang-adk, worker and sandbox
+                   images; default: read from the cluster) byte-for-byte into the local
+                   registry, digests unchanged. --list only prints them (to copy them into
+                   a registry of your own for --kagent-image-registry HOST[/PATH])
   llm-egress [start|stop|status]
                    relay hosted model APIs (Anthropic/OpenAI) through the Mac for nodes
                    without internet (restart it after a reboot)
@@ -304,9 +306,13 @@ EVERYTHING
                            TLS stays end to end. auto: local profile with --prefetch-images on
   --llm-egress-host H      extra hostname for the relay (repeatable)
   --kagent-image-registry R
-                           kagent chart global.imageRegistry (kagent's air-gap setting). "local":
-                           the local registry as the nodes reach it (run `mirror-images` first).
-                           Off by default: offline nodes fetch ghcr.io through the Mac relay
+                           kagent chart global.imageRegistry (kagent's air-gap setting): moves the
+                           controller, UI, worker, sandbox and built-in Harness images (claude,
+                           codex, golang-adk) to R, same paths and digests (ghcr.io/kagent-dev/X
+                           -> R/kagent-dev/X). "local": the local registry as the nodes reach it
+                           (run `mirror-images` first). For any other R, copy the images there
+                           yourself first (mirror-images --list). Off by default: offline nodes
+                           fetch ghcr.io through the Mac relay
   --gvisor-stage auto|on|off
                            copy the gVisor release atelet needs into the cluster's object store
                            and point SandboxConfig gvisor-default at it (kagent's air-gap steps).
@@ -2205,10 +2211,47 @@ atelet_images() {
     echo
     # kagent's own images: global.imageRegistry moves them to the mirror as well
     kubectl get pods -n "$KAGENT_NS" -o jsonpath='{..image}' 2>/dev/null
-  } | tr ' ' '\n' | grep -E '.+/.+' | grep -vE "^(localhost:${REGISTRY_PORT}|[0-9.]+:5000)/" | sort -u || true
+    echo
+    kubectl get workerpools -A -o jsonpath='{..workerImage}' 2>/dev/null
+    echo
+    # Built-in Harness images (claude-harness, codex-harness, golang-adk) and the sandbox
+    # guest image. They only live in the controller's config until an Agent uses them, and
+    # global.imageRegistry rewrites all of them (kagent chart _helpers.tpl, 1.0.1).
+    kagent_config_images
+  } | tr ' ' '\n' | grep -E '.+/.+' | mirror_source_ref | sort -u || true
+}
+kagent_config_images() {
+  kubectl -n "$KAGENT_NS" get configmap kagent-controller -o jsonpath='{.data.controller\.yaml}' 2>/dev/null \
+    | grep -oE '[A-Za-z0-9.:-]+/[A-Za-z0-9._/-]+(:[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}' || true
+  kubectl -n "$KAGENT_NS" get configmap kagent-controller -o jsonpath='{.data.controller\.yaml}' 2>/dev/null \
+    | sed -n 's/^ *guestImage: *"\{0,1\}\([^" ]*\)"\{0,1\} *$/\1/p' || true
+}
+# Images already pointed at the local mirror (an earlier --kagent-image-registry run) are
+# copied again from where they came from, so a new kagent version's digests still land in
+# the mirror. Only kagent's own images (ghcr.io/kagent-dev/...) can be traced back; any
+# other mirrored reference is dropped.
+mirror_source_ref() {
+  local ref path ext="${KAGENT_IMAGE_REGISTRY%/}"
+  [ "$ext" != local ] || ext=""
+  while read -r ref; do
+    if [ -n "$ext" ] && [ "${ref#"$ext"/}" != "$ref" ]; then
+      path="${ref#"$ext"/}"
+      case "$path" in kagent-dev/*) echo "ghcr.io/${path}";; esac
+      continue
+    fi
+    case "$ref" in
+      "localhost:${REGISTRY_PORT}/"*|"127.0.0.1:${REGISTRY_PORT}/"*|[0-9]*.[0-9]*.[0-9]*.[0-9]*:5000/*)
+        path="${ref#*/}"
+        case "$path" in kagent-dev/*) echo "ghcr.io/${path}";; esac;;
+      *) echo "$ref";;
+    esac
+  done
 }
 mirror_images() {
   local imgs="$*" dest="127.0.0.1:${REGISTRY_PORT}"
+  # --list: print what would be copied, e.g. to copy it yourself (crane/skopeo copy --all)
+  # into a registry of your own and install with --kagent-image-registry HOST[/PATH]
+  if [ "$imgs" = "--list" ]; then atelet_images; return 0; fi
   [ -n "$imgs" ] || imgs=$(atelet_images)
   [ -n "$imgs" ] || { warn "no images to mirror (no Agents/ActorTemplates/SandboxConfigs found)"; return 0; }
   log "Copying images atelet pulls into the local registry (${dest}, digests unchanged)"

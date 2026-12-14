@@ -155,6 +155,33 @@ the pod. Nodes see the Mac's images through the shared image store, so no image 
 chart values change. Preflight reports whether the nodes can reach the internet. After
 deploying an example, `agentpocctl node-images` does one such pass.
 
+Agent runtimes are the exception: Substrate's atelet pulls the built-in Harness images
+(`claude-harness`, `codex-harness`, `golang-adk`, digest-pinned on `ghcr.io/kagent-dev/kagent`
+in the `kagent-controller` ConfigMap) itself, not through the kubelet, so the shared store
+doesn't help. kagent's `global.imageRegistry` value moves them (and the controller, UI,
+worker and sandbox images) to another registry, same path and digest:
+`ghcr.io/kagent-dev/kagent/claude-harness@sha256:...` becomes
+`<registry>/kagent-dev/kagent/claude-harness@sha256:...`. The installer sets it with
+`--kagent-image-registry`:
+
+```bash
+# local profile: copy the images into the local registry (Mac pulls, same digests),
+# then reinstall kagent pointing at it (<registry ip>:5000, plain HTTP; atelet allows
+# plain HTTP to private IPs)
+./agentpocctl mirror-images
+./agentpocctl install --kagent-image-registry local
+
+# a registry of your own that the nodes reach (Harbor, Artifactory, ...)
+./agentpocctl mirror-images --list | while read -r img; do
+  crane copy "$img" "harbor.example.com/mirror/${img#*/}"   # or: skopeo copy --all
+done
+./agentpocctl install --kagent-image-registry harbor.example.com/mirror
+```
+
+By default (`--kagent-image-registry` unset) offline nodes instead reach ghcr.io through
+the Mac's SNI relay (CoreDNS + node `/etc/hosts`), which needs the Mac to reach ghcr.io and
+bind :443. Use the registry override when that relay isn't an option.
+
 Monitoring knobs: `--monitoring-ns`, `--prometheus install|URL` (your own Prometheus; Grafana
 points at it), `--no-grafana`, `--prometheus-retention 7d`, `--prometheus-storage 20Gi`
 (PVC on `--storage-class`), `--resources prometheus=memory-limit=2Gi`, `--scale grafana=N`,
