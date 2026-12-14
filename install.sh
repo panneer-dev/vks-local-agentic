@@ -14,7 +14,7 @@ set -Eeuo pipefail
 # ----------------------------- pinned versions -------------------------------
 # Override any of these through the environment, e.g. KAGENT_VERSION=1.0.2 ./install.sh
 # Checked against upstream docs on 2026-12-05.
-INSTALLER_REV="2026-12-14.4"   # bumped on every change; printed at start and by 'agentpocctl version'
+INSTALLER_REV="2026-12-14.6"   # bumped on every change; printed at start and by 'agentpocctl version'
 : "${KAGENT_VERSION:=1.0.1}"                 # kagent CLI + charts (kagent.dev/docs/kagent/latest/setup/installation)
 : "${NODE_IMAGE:=docker.io/kindest/node:v1.37.0}" # `container cluster` defaults to v1.35.x; kagent 1.0 / Substrate 1.0 need 1.37+
 : "${MIN_CONTAINER_VERSION:=1.7.1}"          # apple/container with the `container cluster` command (renamed from `k8s`)
@@ -66,14 +66,20 @@ WORKER_MEMORY="8g"
 CNI="auto"                 # auto | cilium | kindnet. auto = cilium when --egress-lockdown on (kindnet may not enforce NetworkPolicy)
 SHARED_IMAGE_STORE=true    # nodes can use images from the Mac's `container` image store
 REGISTRY=true              # derived from REGISTRY_MODE
-REGISTRY_MODE="local"      # local (registry container on localhost:5001) | external (REGISTRY_URL) | none
+REGISTRY_MODE="cluster"    # cluster (registry pod inside the cluster, NodePort) | local (registry container
+                           # on the Mac, localhost:5001) | external (REGISTRY_URL) | none
+REGISTRY_NS="kagent-registry"   # cluster: namespace of the in-cluster registry
+REGISTRY_NODEPORT="30500"  # cluster: nodes and atelet pull from <node ip>:REGISTRY_NODEPORT (plain HTTP)
+REGISTRY_STORAGE="hostpath" # cluster: hostpath (survives pod restarts, pinned to one node) | emptydir
+REGISTRY_HOSTPATH="/var/lib/kagent-registry"
 REGISTRY_URL=""            # external: host:port of a plain-HTTP registry the nodes can reach
 REGISTRY_NAME="kagent-registry"
 CNI_MANIFEST=""            # your own CNI manifest for --create-cluster (overrides --cni)
 REGISTRY_PORT="5001"
 MIRROR_IMAGES=""
 KAGENT_IMAGE_REGISTRY="auto" # kagent chart global.imageRegistry: auto | off | local | HOST[/PATH]. "local" = the
-                           # local registry as the nodes reach it (<ip>:5000). Nodes without internet: atelet
+                           # installer's registry as the nodes reach it (--registry cluster: <node ip>:30500,
+                           # --registry local: <container ip>:5000). Nodes without internet: atelet
                            # pulls the agent runtime images itself, so they must come from a registry the
                            # nodes reach (kagent air-gap guide). auto = local for the local profile with
                            # --prefetch-images on and the local registry reachable from the nodes
@@ -176,7 +182,7 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 # Keys a config file / profile may set (KEY=value lines). Same names as the variables above.
 CONFIG_KEYS="CREATE_CLUSTER CLUSTER_NAME WORKERS NODE_CPUS NODE_MEMORY WORKER_CPUS WORKER_MEMORY NODE_IMAGE
-CNI CNI_MANIFEST SHARED_IMAGE_STORE REGISTRY_MODE REGISTRY_URL REGISTRY_PORT
+CNI CNI_MANIFEST SHARED_IMAGE_STORE REGISTRY_MODE REGISTRY_URL REGISTRY_PORT REGISTRY_NS REGISTRY_NODEPORT REGISTRY_STORAGE REGISTRY_HOSTPATH
 INSTALL_KAGENT KAGENT_VERSION PROVIDER MODEL LLM LLM_MODEL LLM_URL LLM_HOST_IP LLM_PVC_SIZE
 STORAGE_CLASS STORAGE STORAGE_DEFAULT BLOCK_CLASS FILE_CLASS NFS_SERVER NFS_SHARE NFS_HOST_PATH NFS_MOUNT_OPTIONS
 NFS_CONTROLLER_REPLICAS VALUES_CSI_NFS HOSTPATH_CSI_VERSION SNAPSHOTTER_VERSION CSI_NFS_CHART_VERSION
@@ -311,7 +317,7 @@ EVERYTHING
                            kagent chart global.imageRegistry (kagent's air-gap setting): moves the
                            controller, UI, worker, sandbox and built-in Harness images (claude,
                            codex, golang-adk) to R, same paths and digests (ghcr.io/kagent-dev/X
-                           -> R/kagent-dev/X). "local": the local registry as the nodes reach it
+                           -> R/kagent-dev/X). "local": the installer's registry (--registry) as the nodes reach it
                            (run `mirror-images` first). For any other R, copy the images there
                            yourself first (mirror-images --list). auto (default): "local" (images
                            copied there on every install) for the local profile with
@@ -352,7 +358,10 @@ CLUSTER
                            is enforced; kindnet is the bundled default
   --cni-manifest FILE      your own CNI manifest instead (e.g. Calico)
   --no-shared-image-store  don't let nodes use the Mac's local `container` images
-  --registry MODE          local (default: registry container on localhost:5001),
+  --registry MODE          cluster (default: registry pod inside the cluster; nodes and atelet
+                           pull from <node ip>:30500, the Mac loads it through kubectl
+                           port-forward, so no route from the Mac to the nodes is needed),
+                           local (registry container on the Mac, localhost:5001),
                            external (--registry-url host:port, plain HTTP) or none
   --no-registry            same as --registry none
   --force                  continue even if preflight finds blocking problems
@@ -685,7 +694,8 @@ parse_args() {
   fi
   case "$LLM" in none|host|cluster|external) ;; *) die "--llm must be none|host|cluster|external";; esac
   if [ "$LLM" = "external" ] && [ -z "$LLM_URL" ]; then die "--llm external needs --llm-url"; fi
-  case "$REGISTRY_MODE" in local|external|none) ;; *) die "--registry must be local|external|none";; esac
+  case "$REGISTRY_MODE" in cluster|local|external|none) ;; *) die "--registry must be cluster|local|external|none";; esac
+  case "$REGISTRY_STORAGE" in hostpath|emptydir) ;; *) die "REGISTRY_STORAGE must be hostpath|emptydir";; esac
   if [ "$REGISTRY_MODE" = "external" ] && [ -z "$REGISTRY_URL" ]; then die "--registry external needs --registry-url host:port"; fi
   if [ "$REGISTRY_MODE" = "none" ]; then REGISTRY=false; else REGISTRY=true; fi
   case "$TRACING_BACKEND" in jaeger|tempo|otlp) ;; *) die "--tracing-backend must be jaeger|tempo|otlp";; esac
@@ -793,8 +803,16 @@ image_archs() {
 }
 
 check_image_arch() {
-  local img="$1" archs
-  archs=$(image_archs "$img")
+  local img="$1" archs src
+  # Images in the local mirror are byte-for-byte copies of ghcr.io/kagent-dev/... (same
+  # manifests): read the source, since the Mac may not reach the mirror (VPN).
+  case "$img" in
+    "localhost:${REGISTRY_PORT}/"*|"127.0.0.1:${REGISTRY_PORT}/"*|[0-9]*.[0-9]*.[0-9]*.[0-9]*:[0-9]*/*)
+      src=$(printf '%s\n' "$img" | mirror_source_ref)
+      if [ -n "$src" ]; then archs=$(image_archs "$src")
+      else ok "${img}: in the local registry (copied with its digests; not checked)"; return 0; fi;;
+    *) archs=$(image_archs "$img");;
+  esac
   case " $archs " in
     *" ? "*|"  ") warn "${img}: could not inspect the manifest (private, not pushed yet, or no crane/skopeo)";;
     *" ${TARGET_ARCH} "*) ok "${img}: ${TARGET_ARCH}${archs:+ (has: ${archs% })}";;
@@ -1124,7 +1142,103 @@ fi'
 
 # ----------------------------- local registry --------------------------------
 # Prefix to push to / use in pod specs for the configured registry.
-registry_prefix() { if [ "$REGISTRY_MODE" = "external" ]; then echo "$REGISTRY_URL"; else echo "localhost:${REGISTRY_PORT}"; fi; }
+registry_prefix() {
+  case "$REGISTRY_MODE" in
+    external) echo "$REGISTRY_URL";;
+    cluster) cluster_registry_endpoint;;
+    *) echo "localhost:${REGISTRY_PORT}";;
+  esac
+}
+# cluster mode: the registry pod runs on the first node; every node and atelet pull from
+# that node's InternalIP:NodePort (RFC1918, so atelet's go-containerregistry uses HTTP).
+CLUSTER_REGISTRY_NODE=""; CLUSTER_REGISTRY_IP=""
+cluster_registry_node() {
+  if [ -z "$CLUSTER_REGISTRY_IP" ]; then
+    if $DRY_RUN; then CLUSTER_REGISTRY_NODE="kagent-control-plane"; CLUSTER_REGISTRY_IP="192.168.64.10"
+    else
+      CLUSTER_REGISTRY_NODE=$(kubectl get nodes -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
+      [ -n "$CLUSTER_REGISTRY_NODE" ] && CLUSTER_REGISTRY_IP=$(kubectl get node "$CLUSTER_REGISTRY_NODE" \
+        -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}' 2>/dev/null || true)
+    fi
+  fi
+  [ -n "$CLUSTER_REGISTRY_IP" ]
+}
+cluster_registry_endpoint() { cluster_registry_node && echo "${CLUSTER_REGISTRY_IP}:${REGISTRY_NODEPORT}"; }
+# Address nodes and atelet pull from (what --kagent-image-registry local resolves to).
+registry_endpoint() {
+  local ip
+  case "$REGISTRY_MODE" in
+    cluster) cluster_registry_endpoint;;
+    external) echo "$REGISTRY_URL";;
+    local) ip=$(registry_ip); [ -n "$ip" ] && echo "${ip}:5000";;
+  esac
+}
+
+# In-cluster registry: Deployment + NodePort Service. Its image (registry:3) is pulled like
+# any other pod image (shared image store / prefetch on offline nodes).
+deploy_cluster_registry() {
+  cluster_registry_node || die "--registry cluster: could not read a node's InternalIP"
+  local vol
+  if [ "$REGISTRY_STORAGE" = hostpath ]; then vol="hostPath: {path: ${REGISTRY_HOSTPATH}, type: DirectoryOrCreate}"
+  else vol="emptyDir: {}"; fi
+  log "In-cluster registry ${REGISTRY_NS}/registry on node ${CLUSTER_REGISTRY_NODE} (${CLUSTER_REGISTRY_IP}:${REGISTRY_NODEPORT})"
+  kapply <<YAML
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ${REGISTRY_NS}
+  labels: {app.kubernetes.io/part-of: kagent-local}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: registry
+  namespace: ${REGISTRY_NS}
+  labels: {app: registry, app.kubernetes.io/part-of: kagent-local}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: registry}}
+  template:
+    metadata:
+      labels: {app: registry}
+    spec:
+      nodeSelector: {kubernetes.io/hostname: "${CLUSTER_REGISTRY_NODE}"}
+      tolerations: [{operator: Exists}]
+      containers:
+      - name: registry
+        image: ${REGISTRY_IMAGE}
+        imagePullPolicy: IfNotPresent
+        env:
+        - {name: REGISTRY_STORAGE_DELETE_ENABLED, value: "true"}
+        ports: [{containerPort: 5000, name: http}]
+        readinessProbe: {httpGet: {path: /v2/, port: 5000}, periodSeconds: 5}
+        resources:
+          requests: {cpu: 20m, memory: 64Mi}
+          limits: {memory: 512Mi}
+        volumeMounts: [{name: data, mountPath: /var/lib/registry}]
+      volumes:
+      - name: data
+        ${vol}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: registry
+  namespace: ${REGISTRY_NS}
+  labels: {app.kubernetes.io/part-of: kagent-local}
+spec:
+  type: NodePort
+  selector: {app: registry}
+  ports: [{name: http, port: 5000, targetPort: 5000, nodePort: ${REGISTRY_NODEPORT}}]
+YAML
+  if ! $DRY_RUN; then
+    kubectl -n "$REGISTRY_NS" rollout status deploy/registry --timeout=5m >/dev/null \
+      || die "the in-cluster registry didn't start (kubectl -n ${REGISTRY_NS} describe pod -l app=registry)"
+  fi
+  rm -f "$REGISTRY_UNREACHABLE_FILE"
+  ok "in-cluster registry ready: nodes and atelet pull from ${CLUSTER_REGISTRY_IP}:${REGISTRY_NODEPORT}; the Mac loads it through kubectl port-forward"
+}
 
 # Can the node reach the registry container over vmnet? A corporate VPN can break that
 # path like it breaks Mac -> API server. Without it, images still reach pods through the
@@ -1190,6 +1304,9 @@ setup_registry() {
   if [ "$REGISTRY_MODE" = "external" ]; then
     log "External registry ${REGISTRY_URL} (plain HTTP)"
     endpoint="$REGISTRY_URL"; aliases="$REGISTRY_URL"; reg_ip="${REGISTRY_URL%%:*}"
+  elif [ "$REGISTRY_MODE" = "cluster" ]; then
+    deploy_cluster_registry
+    endpoint=$(cluster_registry_endpoint); aliases="${endpoint} localhost:${REGISTRY_PORT}"
   else
     log "Local registry ${REGISTRY_NAME} on localhost:${REGISTRY_PORT}"
     have container || { warn "Apple's container CLI not available; skipping the local registry"; return 0; }
@@ -1295,6 +1412,17 @@ push_image() {
       *) die "${src} has no linux/${TARGET_ARCH} variant (has: ${archs% })";;
     esac
     run container image pull --platform "linux/${TARGET_ARCH}" "$src"
+  fi
+  if [ "$REGISTRY_MODE" = cluster ] && ! $DRY_RUN; then
+    # Push through kubectl port-forward; pods pull the same path from <node ip>:NodePort.
+    ensure_local_registry || die "can't reach the in-cluster registry through kubectl port-forward"
+    local pdst="${LOCAL_REGISTRY_DEST}/${path}" rc=0
+    run container image tag "$src" "$pdst"
+    run container image push --scheme http --platform "linux/${TARGET_ARCH}" "$pdst" || rc=$?
+    registry_tunnel_stop
+    [ "$rc" = 0 ] || die "push through the port-forward failed"
+    ok "pushed linux/${TARGET_ARCH}. Use image: ${dst}"
+    return 0
   fi
   run container image tag "$src" "$dst"
   if [ "$REGISTRY_MODE" != external ] && [ -f "$REGISTRY_UNREACHABLE_FILE" ]; then
@@ -2252,7 +2380,7 @@ mirror_source_ref() {
       continue
     fi
     case "$ref" in
-      "localhost:${REGISTRY_PORT}/"*|"127.0.0.1:${REGISTRY_PORT}/"*|[0-9]*.[0-9]*.[0-9]*.[0-9]*:5000/*)
+      "localhost:${REGISTRY_PORT}/"*|"127.0.0.1:${REGISTRY_PORT}/"*|[0-9]*.[0-9]*.[0-9]*.[0-9]*:[0-9]*/*)
         path="${ref#*/}"
         case "$path" in kagent-dev/*) echo "ghcr.io/${path}";; esac;;
       *) echo "$ref";;
@@ -2304,7 +2432,29 @@ find_local_registry() {
 # The registry container stops with the Mac (reboot, `container system stop`) and
 # `container` doesn't restart it: start (or create) it once and look again. setup_registry
 # also rewires the nodes' hosts.toml, since a restarted container can get another IP.
+# cluster mode: kubectl port-forward to the registry Service (rides the API server, so it
+# works behind the VPN and through the API tunnel).
+registry_port_forward_start() {
+  registry_tunnel_stop
+  mkdir -p "$STATE_DIR"
+  kubectl -n "$REGISTRY_NS" port-forward svc/registry "${REGISTRY_TUNNEL_PORT}:5000" \
+    >> "$STATE_DIR/registry-port-forward.log" 2>&1 &
+  REGISTRY_TUNNEL_PID=$!
+  local i
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    registry_answers "127.0.0.1:${REGISTRY_TUNNEL_PORT}" && { LOCAL_REGISTRY_DEST="127.0.0.1:${REGISTRY_TUNNEL_PORT}"; return 0; }
+    sleep 1
+  done
+  registry_tunnel_stop; return 1
+}
 ensure_local_registry() {
+  if [ "$REGISTRY_MODE" = cluster ]; then
+    if ! kubectl -n "$REGISTRY_NS" get deploy registry >/dev/null 2>&1; then
+      ( setup_registry ) || return 1
+    fi
+    registry_port_forward_start
+    return
+  fi
   find_local_registry && return 0
   [ "$REGISTRY_MODE" = local ] && have container || return 1
   log "Starting the local registry ${REGISTRY_NAME}"
@@ -2317,7 +2467,7 @@ resolve_kagent_image_registry() {
   case "$KAGENT_IMAGE_REGISTRY" in
     off) KAGENT_IMAGE_REGISTRY=""; return 1;;
     auto|"") KAGENT_IMAGE_REGISTRY=""
-      [ "$CLUSTER_PROFILE" = local ] && [ "$PREFETCH_IMAGES" = on ] && [ "$REGISTRY_MODE" = local ] \
+      [ "$CLUSTER_PROFILE" = local ] && [ "$PREFETCH_IMAGES" = on ] && { [ "$REGISTRY_MODE" = local ] || [ "$REGISTRY_MODE" = cluster ]; } \
         && [ ! -f "$REGISTRY_UNREACHABLE_FILE" ] && $INSTALL_KAGENT || return 1
       return 0;;
     *) return 1;;
@@ -2358,7 +2508,11 @@ mirror_images() {
   log "Copying images atelet pulls into the local registry (digests unchanged)"
   if $DRY_RUN; then echo "  [dry-run] image_mirror.py --dest ${dest} $(echo $imgs)"; return 0; fi
   have python3 || die "mirror-images needs python3"
-  ensure_local_registry || die "the local registry isn't answering on ${dest} or its container IP. Check: container ls -a | grep ${REGISTRY_NAME}; container logs ${REGISTRY_NAME}"
+  if [ "$REGISTRY_MODE" = cluster ]; then
+    ensure_local_registry || die "can't reach the in-cluster registry through kubectl port-forward (see $STATE_DIR/registry-port-forward.log; kubectl -n ${REGISTRY_NS} get pods)"
+  else
+    ensure_local_registry || die "the local registry isn't answering on ${dest} or its container IP. Check: container ls -a | grep ${REGISTRY_NAME}; container logs ${REGISTRY_NAME}"
+  fi
   dest="$LOCAL_REGISTRY_DEST"
   local rc=0
   # shellcheck disable=SC2086
@@ -2604,7 +2758,7 @@ resolve_cluster_profile() {
   fi
   if [ "$CLUSTER_PROFILE" = datacenter ]; then
     $CREATE_CLUSTER && die "--create-cluster makes an Apple container cluster on this Mac; drop it, or use --cluster-profile local"
-    if [ "$REGISTRY_MODE" = local ]; then
+    if [ "$REGISTRY_MODE" = local ] || [ "$REGISTRY_MODE" = cluster ]; then
       REGISTRY_MODE=none; REGISTRY=false   # never write containerd config onto datacenter nodes
     fi
     [ "$STORAGE" = auto ] && STORAGE=none
@@ -2976,7 +3130,7 @@ install_kagent() {
   fi
   if [ -n "$KAGENT_IMAGE_REGISTRY" ]; then
     local kreg="$KAGENT_IMAGE_REGISTRY" rip
-    if [ "$kreg" = local ]; then rip=$(registry_ip); [ -n "$rip" ] || die "--kagent-image-registry local: the local registry isn't running"; kreg="${rip}:5000"; fi
+    if [ "$kreg" = local ]; then rip=$(registry_endpoint); [ -n "$rip" ] || die "--kagent-image-registry local: the registry isn't running (--registry ${REGISTRY_MODE})"; kreg="$rip"; fi
     printf 'global:\n  imageRegistry: "%s"\n' "$kreg" > "$STATE_DIR/kagent-registry-values.yaml"
     files="${files:+$files, }\"$STATE_DIR/kagent-registry-values.yaml\""
     ok "kagent images (agent runtime included) from ${kreg}"
@@ -3769,7 +3923,8 @@ summary() {
   Context:        $(kubectl config current-context 2>/dev/null)
   kagent UI:      kubectl -n ${KAGENT_NS} port-forward svc/kagent-ui 8082:8080   ->  http://localhost:8082
 EOF
-  $REGISTRY && echo "  Registry:       container image push --scheme http $(registry_prefix)/<image>   (or: agentpocctl push-image <image>)"
+  if [ "$REGISTRY_MODE" = cluster ]; then $REGISTRY && echo "  Registry:       in-cluster ${REGISTRY_NS}/registry, pods pull $(registry_prefix)/<image>   (push: agentpocctl push-image <image>)"
+  else $REGISTRY && echo "  Registry:       container image push --scheme http $(registry_prefix)/<image>   (or: agentpocctl push-image <image>)"; fi
   $AGENTGATEWAY && echo "  Model:          ${PROVIDER} ${MODEL} via ${AGW_URL} (ModelConfigs ${KAGENT_NS}/agentgateway-model, ${KAGENT_NS}/default-model-config)"
   if $TRACING; then case "$TRACING_BACKEND" in
     jaeger) echo "  Traces:         kubectl -n ${TEL_NS} port-forward svc/jaeger 16686   ->  http://localhost:16686";;
