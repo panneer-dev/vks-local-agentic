@@ -92,31 +92,36 @@ class Source:
         return self._req(f"blobs/{digest}")
 
 
+# The destination is the local registry (127.0.0.1 or a vmnet IP): never send it through a
+# company HTTP(S)_PROXY, which would answer for it or refuse. Sources still use the proxy.
+DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 class Dest:
     def __init__(self, registry, repo):
         self.base, self.repo = f"http://{registry}/v2/{repo}", repo
 
     def has_blob(self, digest):
         try:
-            urllib.request.urlopen(urllib.request.Request(f"{self.base}/blobs/{digest}", method="HEAD"), timeout=30)
+            DIRECT.open(urllib.request.Request(f"{self.base}/blobs/{digest}", method="HEAD"), timeout=30)
             return True
         except urllib.error.HTTPError:
             return False
 
     def put_blob(self, digest, data):
-        with urllib.request.urlopen(urllib.request.Request(f"{self.base}/blobs/uploads/", method="POST", data=b""), timeout=30) as r:
+        with DIRECT.open(urllib.request.Request(f"{self.base}/blobs/uploads/", method="POST", data=b""), timeout=30) as r:
             loc = r.headers["Location"]
         if loc.startswith("/"):
             loc = self.base.split("/v2/")[0] + loc
         loc += ("&" if "?" in loc else "?") + "digest=" + urllib.parse.quote(digest)
         req = urllib.request.Request(loc, method="PUT", data=data)
         req.add_header("Content-Type", "application/octet-stream")
-        urllib.request.urlopen(req, timeout=600).close()
+        DIRECT.open(req, timeout=600).close()
 
     def put_manifest(self, ref, data, media_type):
         req = urllib.request.Request(f"{self.base}/manifests/{ref}", method="PUT", data=data)
         req.add_header("Content-Type", media_type)
-        urllib.request.urlopen(req, timeout=60).close()
+        DIRECT.open(req, timeout=60).close()
 
 
 def copy_manifest(src, dst, ref):

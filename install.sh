@@ -14,7 +14,7 @@ set -Eeuo pipefail
 # ----------------------------- pinned versions -------------------------------
 # Override any of these through the environment, e.g. KAGENT_VERSION=1.0.2 ./install.sh
 # Checked against upstream docs on 2026-12-05.
-INSTALLER_REV="2026-12-14.2"   # bumped on every change; printed at start and by 'agentpocctl version'
+INSTALLER_REV="2026-12-14.3"   # bumped on every change; printed at start and by 'agentpocctl version'
 : "${KAGENT_VERSION:=1.0.1}"                 # kagent CLI + charts (kagent.dev/docs/kagent/latest/setup/installation)
 : "${NODE_IMAGE:=docker.io/kindest/node:v1.37.0}" # `container cluster` defaults to v1.35.x; kagent 1.0 / Substrate 1.0 need 1.37+
 : "${MIN_CONTAINER_VERSION:=1.7.1}"          # apple/container with the `container cluster` command (renamed from `k8s`)
@@ -2265,7 +2265,9 @@ mirror_source_ref() {
 # restart it, so start (or create) it again first; setup_registry also rewires the
 # nodes' hosts.toml, since a restarted container can come back on another IP.
 LOCAL_REGISTRY_DEST=""
-registry_answers() { curl -fsS -m 5 "http://$1/v2/" >/dev/null 2>&1; }
+# --noproxy: a company HTTP(S)_PROXY would otherwise get 127.0.0.1 / the vmnet IP (seen on
+# the Mac: registry running, yet "isn't answering").
+registry_answers() { curl --noproxy '*' -fsS -m 5 "http://$1/v2/" >/dev/null 2>&1; }
 find_local_registry() {
   local ip
   registry_answers "127.0.0.1:${REGISTRY_PORT}" && { LOCAL_REGISTRY_DEST="127.0.0.1:${REGISTRY_PORT}"; return 0; }
