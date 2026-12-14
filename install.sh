@@ -14,7 +14,7 @@ set -Eeuo pipefail
 # ----------------------------- pinned versions -------------------------------
 # Override any of these through the environment, e.g. KAGENT_VERSION=1.0.2 ./install.sh
 # Checked against upstream docs on 2026-12-05.
-INSTALLER_REV="2026-12-14.3"   # bumped on every change; printed at start and by 'agentpocctl version'
+INSTALLER_REV="2026-12-14.4"   # bumped on every change; printed at start and by 'agentpocctl version'
 : "${KAGENT_VERSION:=1.0.1}"                 # kagent CLI + charts (kagent.dev/docs/kagent/latest/setup/installation)
 : "${NODE_IMAGE:=docker.io/kindest/node:v1.37.0}" # `container cluster` defaults to v1.35.x; kagent 1.0 / Substrate 1.0 need 1.37+
 : "${MIN_CONTAINER_VERSION:=1.7.1}"          # apple/container with the `container cluster` command (renamed from `k8s`)
@@ -2265,28 +2265,52 @@ mirror_source_ref() {
 # restart it, so start (or create) it again first; setup_registry also rewires the
 # nodes' hosts.toml, since a restarted container can come back on another IP.
 LOCAL_REGISTRY_DEST=""
-# --noproxy: a company HTTP(S)_PROXY would otherwise get 127.0.0.1 / the vmnet IP (seen on
-# the Mac: registry running, yet "isn't answering").
-registry_answers() { curl --noproxy '*' -fsS -m 5 "http://$1/v2/" >/dev/null 2>&1; }
+REGISTRY_TUNNEL_PORT="${REGISTRY_TUNNEL_PORT:-15000}"
+REGISTRY_TUNNEL_PID=""
+# --noproxy: a company HTTP(S)_PROXY would otherwise get 127.0.0.1 / the vmnet IP.
+registry_answers() { curl --noproxy '*' -fsS -m 3 "http://$1/v2/" >/dev/null 2>&1; }
+# A VPN can capture the Mac's route to the vmnet subnet (seen on the Mac: the node reaches
+# the registry at <ip>:5000, the Mac reaches neither that nor the published 127.0.0.1 port).
+# Then go through the node: api_tunnel.py listens on 127.0.0.1:REGISTRY_TUNNEL_PORT and relays
+# each connection with `container exec -i NODE` to <ip>:5000, which needs no IP routing.
+registry_tunnel_start() { # registry_tunnel_start <reg ip>
+  is_apple_cluster && have python3 || return 1
+  registry_tunnel_stop
+  python3 "$SCRIPT_DIR/components/api-tunnel/api_tunnel.py" --node "$CLUSTER_NAME" \
+    --port "$REGISTRY_TUNNEL_PORT" --target "$1:5000" >> "$STATE_DIR/registry-tunnel.log" 2>&1 &
+  REGISTRY_TUNNEL_PID=$!
+  local i
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    registry_answers "127.0.0.1:${REGISTRY_TUNNEL_PORT}" && return 0
+    sleep 1
+  done
+  registry_tunnel_stop; return 1
+}
+registry_tunnel_stop() { [ -z "$REGISTRY_TUNNEL_PID" ] || { kill "$REGISTRY_TUNNEL_PID" 2>/dev/null || true; REGISTRY_TUNNEL_PID=""; }; }
 find_local_registry() {
   local ip
   registry_answers "127.0.0.1:${REGISTRY_PORT}" && { LOCAL_REGISTRY_DEST="127.0.0.1:${REGISTRY_PORT}"; return 0; }
   container inspect "$REGISTRY_NAME" >/dev/null 2>&1 || return 1
-  ip=$(registry_ip)
-  [ -n "$ip" ] && registry_answers "${ip}:5000" && { LOCAL_REGISTRY_DEST="${ip}:5000"; return 0; }
+  ip=$(registry_ip); [ -n "$ip" ] || return 1
+  registry_answers "${ip}:5000" && { LOCAL_REGISTRY_DEST="${ip}:5000"; return 0; }
+  mkdir -p "$STATE_DIR"
+  if registry_tunnel_start "$ip"; then
+    LOCAL_REGISTRY_DEST="127.0.0.1:${REGISTRY_TUNNEL_PORT}"
+    ok "the Mac can't reach the registry directly (VPN?); copying through node ${CLUSTER_NAME} (container exec)"
+    return 0
+  fi
   return 1
 }
+# The registry container stops with the Mac (reboot, `container system stop`) and
+# `container` doesn't restart it: start (or create) it once and look again. setup_registry
+# also rewires the nodes' hosts.toml, since a restarted container can get another IP.
 ensure_local_registry() {
   find_local_registry && return 0
   [ "$REGISTRY_MODE" = local ] && have container || return 1
   log "Starting the local registry ${REGISTRY_NAME}"
   ( setup_registry ) || return 1
-  local i
-  for i in $(seq 1 20); do
-    find_local_registry && { ok "local registry answering on ${LOCAL_REGISTRY_DEST}"; return 0; }
-    sleep 1
-  done
-  return 1
+  sleep 2
+  find_local_registry
 }
 # --kagent-image-registry auto|off -> "" or "local". Returns 0 when auto picked "local".
 resolve_kagent_image_registry() {
@@ -2336,8 +2360,11 @@ mirror_images() {
   have python3 || die "mirror-images needs python3"
   ensure_local_registry || die "the local registry isn't answering on ${dest} or its container IP. Check: container ls -a | grep ${REGISTRY_NAME}; container logs ${REGISTRY_NAME}"
   dest="$LOCAL_REGISTRY_DEST"
+  local rc=0
   # shellcheck disable=SC2086
-  if python3 "$SCRIPT_DIR/components/image-mirror/image_mirror.py" --dest "$dest" $imgs > "$STATE_DIR/mirror-images.out"; then
+  python3 "$SCRIPT_DIR/components/image-mirror/image_mirror.py" --dest "$dest" $imgs > "$STATE_DIR/mirror-images.out" || rc=$?
+  registry_tunnel_stop
+  if [ "$rc" = 0 ]; then
     while read -r src _ dst; do ok "${src} -> ${dst}"; done < "$STATE_DIR/mirror-images.out"
     touch "$STATE_DIR/kagent-mirrored"
   else
