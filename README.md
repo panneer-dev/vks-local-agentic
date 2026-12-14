@@ -162,12 +162,20 @@ doesn't help. kagent's `global.imageRegistry` value moves them (and the controll
 worker and sandbox images) to another registry, same path and digest:
 `ghcr.io/kagent-dev/kagent/claude-harness@sha256:...` becomes
 `<registry>/kagent-dev/kagent/claude-harness@sha256:...`. The installer sets it with
-`--kagent-image-registry`:
+`--kagent-image-registry` (default `auto`).
+
+On the local profile with `--prefetch-images on` and the local registry reachable from the
+nodes, `auto` does this on every `install`: copy kagent's images into the local registry
+(the Mac pulls, digests unchanged; on a fresh cluster kagent is installed from ghcr.io once
+first so the ConfigMap names the digests), install kagent with
+`global.imageRegistry=<registry ip>:5000` (plain HTTP; atelet allows it for private IPs),
+copy again for any new digests and restart the controller. Elsewhere `auto` means off.
 
 ```bash
-# local profile: copy the images into the local registry (Mac pulls, same digests),
-# then reinstall kagent pointing at it (<registry ip>:5000, plain HTTP; atelet allows
-# plain HTTP to private IPs)
+# check: should show <registry ip>:5000/kagent-dev/...
+kubectl -n kagent get cm kagent-controller -o yaml | grep harness
+
+# by hand (same thing)
 ./agentpocctl mirror-images
 ./agentpocctl install --kagent-image-registry local
 
@@ -178,9 +186,9 @@ done
 ./agentpocctl install --kagent-image-registry harbor.example.com/mirror
 ```
 
-By default (`--kagent-image-registry` unset) offline nodes instead reach ghcr.io through
-the Mac's SNI relay (CoreDNS + node `/etc/hosts`), which needs the Mac to reach ghcr.io and
-bind :443. Use the registry override when that relay isn't an option.
+`--kagent-image-registry off` keeps the images on ghcr.io; offline nodes then depend on the
+Mac's SNI relay (CoreDNS + node `/etc/hosts`), which needs the Mac to reach ghcr.io and
+bind :443.
 
 Monitoring knobs: `--monitoring-ns`, `--prometheus install|URL` (your own Prometheus; Grafana
 points at it), `--no-grafana`, `--prometheus-retention 7d`, `--prometheus-storage 20Gi`
