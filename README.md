@@ -127,7 +127,7 @@ settings** the installer touches:
 | | `local` (Apple container cluster on the Mac) | `datacenter` (managed cluster) |
 |---|---|---|
 | Cluster | `--create-cluster` allowed: node image >= v1.37, Cilium so NetworkPolicy is enforced | never created; `--create-cluster` is refused |
-| Registry | local registry container, `hosts.toml` written onto every node | nothing written onto nodes; `--registry external` only |
+| Registry | in-cluster registry pod (NodePort), `hosts.toml` written onto every node | nothing written onto nodes; `--registry external` only |
 | Storage | Mac `block` provisioner as the default class (`--storage`) | no provisioner; PVCs use `--storage-class` or the cluster default |
 | Local LLM | `--llm host` (Ollama on the Mac) | `--llm host` refused unless `--llm-host-ip`; use `cluster` or `external` |
 | CNI check | warns if Cilium is missing | skipped (your CNI) |
@@ -164,15 +164,22 @@ worker and sandbox images) to another registry, same path and digest:
 `<registry>/kagent-dev/kagent/claude-harness@sha256:...`. The installer sets it with
 `--kagent-image-registry` (default `auto`).
 
-On the local profile with `--prefetch-images on` and the local registry reachable from the
-nodes, `auto` does this on every `install`: copy kagent's images into the local registry
-(the Mac pulls, digests unchanged; on a fresh cluster kagent is installed from ghcr.io once
-first so the ConfigMap names the digests), install kagent with
-`global.imageRegistry=<registry ip>:5000` (plain HTTP; atelet allows it for private IPs),
-copy again for any new digests and restart the controller. Elsewhere `auto` means off.
+On the local profile with `--prefetch-images on`, `auto` does this on every `install`:
+copy kagent's images into the installer's registry (the Mac pulls, digests unchanged; on a
+fresh cluster kagent is installed from ghcr.io once first so the ConfigMap names the
+digests), install kagent with `global.imageRegistry` pointing at it, copy again for any new
+digests and restart the controller. Elsewhere `auto` means off.
+
+The registry is in-cluster by default (`--registry cluster`): a `registry:3` Deployment in
+`kagent-registry` with a NodePort Service. Nodes and atelet pull from
+`<node ip>:30500` over plain HTTP (containerd via the `hosts.toml` DaemonSet; atelet allows
+plain HTTP to private IPs), and the Mac loads it through `kubectl port-forward`, so a VPN
+that blocks the Mac's route to the node VMs doesn't matter. Data lives in a hostPath on
+the first node (`REGISTRY_STORAGE=hostpath`, or `emptydir`). `--registry local` is the
+older registry container on the Mac.
 
 ```bash
-# check: should show <registry ip>:5000/kagent-dev/...
+# check: should show <node ip>:30500/kagent-dev/...
 kubectl -n kagent get cm kagent-controller -o yaml | grep harness
 
 # by hand (same thing)
@@ -396,7 +403,7 @@ class name. Its limits:
 | | `--create-cluster` | `container cluster create` (`--name`, `--node-image`, `--cpus`, `--memory`, `--workers N`, `--worker-cpus`, `--worker-memory`). |
 | | `--cni auto\|cilium\|kindnet` | `auto` = Cilium when egress lockdown is on, so NetworkPolicy is enforced. |
 | | `--no-shared-image-store` | Don't let nodes use images from the Mac's `container` image store. |
-| | `--registry local\|external\|none` | Local registry container (default), your own registry (`--registry-url`), or none. |
+| | `--registry cluster\|local\|external\|none` | In-cluster registry pod (default), registry container on the Mac, your own registry (`--registry-url`), or none. |
 | | `--force` | Continue even if preflight finds blocking problems. |
 | kagent | `--provider auto\|local\|openai\|anthropic` | `auto` = `local` when `--llm` is set, else `openai`. Hosted providers read `OPENAI_API_KEY` / `ANTHROPIC_API_KEY`. |
 | | `--kagent-version V`, `--kagent-values FILE`, `--skip-kagent` | Pin the version, pass extra Helm values to `kagent install`, or skip kagent. |
@@ -457,7 +464,10 @@ on the apiserver, controller-manager and kubelets, plus
   Mac's `container` image store directly, so `container build -t my-agent:dev .` and then
   `image: my-agent:dev` works with no push. A local image wins over a registry image of the
   same name, so use a new tag or `imagePullPolicy: Always` after rebuilding.
-- *Local registry*: a `registry:3` container started with `container run`, published on
+- *In-cluster registry* (default, `--registry cluster`): a `registry:3` pod in
+  `kagent-registry`, NodePort 30500. Pods use `<node ip>:30500/<name>`;
+  `./agentpocctl push-image <image>` pushes through `kubectl port-forward`.
+- *Local registry* (`--registry local`): a `registry:3` container started with `container run`, published on
   `localhost:5001`. The node VMs are hidden from the `container` CLI, so a small DaemonSet
   in `kube-system` writes containerd `hosts.toml` files on every node that send
   `localhost:5001/*` to the registry container's address over plain HTTP. Push with
