@@ -2259,6 +2259,33 @@ mirror_source_ref() {
     esac
   done
 }
+# Where the Mac pushes into the local registry: 127.0.0.1:PORT (published port), else the
+# container's own vmnet address <ip>:5000 (works when port publishing doesn't). The
+# container stops with the Mac (reboot, `container system stop`) and `container` doesn't
+# restart it, so start (or create) it again first; setup_registry also rewires the
+# nodes' hosts.toml, since a restarted container can come back on another IP.
+LOCAL_REGISTRY_DEST=""
+registry_answers() { curl -fsS -m 5 "http://$1/v2/" >/dev/null 2>&1; }
+find_local_registry() {
+  local ip
+  registry_answers "127.0.0.1:${REGISTRY_PORT}" && { LOCAL_REGISTRY_DEST="127.0.0.1:${REGISTRY_PORT}"; return 0; }
+  container inspect "$REGISTRY_NAME" >/dev/null 2>&1 || return 1
+  ip=$(registry_ip)
+  [ -n "$ip" ] && registry_answers "${ip}:5000" && { LOCAL_REGISTRY_DEST="${ip}:5000"; return 0; }
+  return 1
+}
+ensure_local_registry() {
+  find_local_registry && return 0
+  [ "$REGISTRY_MODE" = local ] && have container || return 1
+  log "Starting the local registry ${REGISTRY_NAME}"
+  ( setup_registry ) || return 1
+  local i
+  for i in $(seq 1 20); do
+    find_local_registry && { ok "local registry answering on ${LOCAL_REGISTRY_DEST}"; return 0; }
+    sleep 1
+  done
+  return 1
+}
 # --kagent-image-registry auto|off -> "" or "local". Returns 0 when auto picked "local".
 resolve_kagent_image_registry() {
   case "$KAGENT_IMAGE_REGISTRY" in
@@ -2285,7 +2312,7 @@ install_kagent_from_local_registry() {
     log "First kagent install: from ghcr.io once, to learn which runtime images to copy"
     install_kagent; installed=true
   fi
-  if curl -fsS -m 5 "http://127.0.0.1:${REGISTRY_PORT}/v2/" >/dev/null 2>&1 && mirror_images; then
+  if ensure_local_registry && mirror_images; then
     KAGENT_IMAGE_REGISTRY=local; install_kagent
     mirror_images || warn "some images could not be copied after the install (see above)"
     kubectl -n "$KAGENT_NS" rollout restart deploy/kagent-controller >/dev/null 2>&1 || true
@@ -2302,10 +2329,11 @@ mirror_images() {
   if [ "$imgs" = "--list" ]; then atelet_images; return 0; fi
   [ -n "$imgs" ] || imgs=$(atelet_images)
   [ -n "$imgs" ] || { warn "no images to mirror (no Agents/ActorTemplates/SandboxConfigs found)"; return 0; }
-  log "Copying images atelet pulls into the local registry (${dest}, digests unchanged)"
+  log "Copying images atelet pulls into the local registry (digests unchanged)"
   if $DRY_RUN; then echo "  [dry-run] image_mirror.py --dest ${dest} $(echo $imgs)"; return 0; fi
   have python3 || die "mirror-images needs python3"
-  curl -fsS -m 5 "http://${dest}/v2/" >/dev/null 2>&1 || die "the local registry isn't answering on ${dest} (./agentpocctl install starts it)"
+  ensure_local_registry || die "the local registry isn't answering on ${dest} or its container IP. Check: container ls -a | grep ${REGISTRY_NAME}; container logs ${REGISTRY_NAME}"
+  dest="$LOCAL_REGISTRY_DEST"
   # shellcheck disable=SC2086
   if python3 "$SCRIPT_DIR/components/image-mirror/image_mirror.py" --dest "$dest" $imgs > "$STATE_DIR/mirror-images.out"; then
     while read -r src _ dst; do ok "${src} -> ${dst}"; done < "$STATE_DIR/mirror-images.out"
