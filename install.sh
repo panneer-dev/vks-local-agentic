@@ -72,9 +72,11 @@ REGISTRY_NAME="kagent-registry"
 CNI_MANIFEST=""            # your own CNI manifest for --create-cluster (overrides --cni)
 REGISTRY_PORT="5001"
 MIRROR_IMAGES=""
-KAGENT_IMAGE_REGISTRY=""   # kagent chart global.imageRegistry; "local" = the local registry as the nodes reach
-                           # it (<ip>:5000). Used for nodes without internet: atelet pulls the agent image
-                           # itself, so it must come from a registry the nodes reach (kagent air-gap guide)
+KAGENT_IMAGE_REGISTRY="auto" # kagent chart global.imageRegistry: auto | off | local | HOST[/PATH]. "local" = the
+                           # local registry as the nodes reach it (<ip>:5000). Nodes without internet: atelet
+                           # pulls the agent runtime images itself, so they must come from a registry the
+                           # nodes reach (kagent air-gap guide). auto = local for the local profile with
+                           # --prefetch-images on and the local registry reachable from the nodes
 INSTALL_KAGENT=true
 PROVIDER="auto"            # auto | local | openai | anthropic
 LLM="none"                 # none | host | cluster | external
@@ -311,8 +313,11 @@ EVERYTHING
                            codex, golang-adk) to R, same paths and digests (ghcr.io/kagent-dev/X
                            -> R/kagent-dev/X). "local": the local registry as the nodes reach it
                            (run `mirror-images` first). For any other R, copy the images there
-                           yourself first (mirror-images --list). Off by default: offline nodes
-                           fetch ghcr.io through the Mac relay
+                           yourself first (mirror-images --list). auto (default): "local" (images
+                           copied there on every install) for the local profile with
+                           --prefetch-images on and the local registry reachable from the nodes;
+                           off otherwise. off: images stay on ghcr.io (offline nodes then depend
+                           on the Mac relay)
   --gvisor-stage auto|on|off
                            copy the gVisor release atelet needs into the cluster's object store
                            and point SandboxConfig gvisor-default at it (kagent's air-gap steps).
@@ -2239,7 +2244,7 @@ kagent_config_images() {
 # other mirrored reference is dropped.
 mirror_source_ref() {
   local ref path ext="${KAGENT_IMAGE_REGISTRY%/}"
-  [ "$ext" != local ] || ext=""
+  case "$ext" in local|auto|off) ext="";; esac
   while read -r ref; do
     if [ -n "$ext" ] && [ "${ref#"$ext"/}" != "$ref" ]; then
       path="${ref#"$ext"/}"
@@ -2254,6 +2259,69 @@ mirror_source_ref() {
     esac
   done
 }
+# Where the Mac pushes into the local registry: 127.0.0.1:PORT (published port), else the
+# container's own vmnet address <ip>:5000 (works when port publishing doesn't). The
+# container stops with the Mac (reboot, `container system stop`) and `container` doesn't
+# restart it, so start (or create) it again first; setup_registry also rewires the
+# nodes' hosts.toml, since a restarted container can come back on another IP.
+LOCAL_REGISTRY_DEST=""
+registry_answers() { curl -fsS -m 5 "http://$1/v2/" >/dev/null 2>&1; }
+find_local_registry() {
+  local ip
+  registry_answers "127.0.0.1:${REGISTRY_PORT}" && { LOCAL_REGISTRY_DEST="127.0.0.1:${REGISTRY_PORT}"; return 0; }
+  container inspect "$REGISTRY_NAME" >/dev/null 2>&1 || return 1
+  ip=$(registry_ip)
+  [ -n "$ip" ] && registry_answers "${ip}:5000" && { LOCAL_REGISTRY_DEST="${ip}:5000"; return 0; }
+  return 1
+}
+ensure_local_registry() {
+  find_local_registry && return 0
+  [ "$REGISTRY_MODE" = local ] && have container || return 1
+  log "Starting the local registry ${REGISTRY_NAME}"
+  ( setup_registry ) || return 1
+  local i
+  for i in $(seq 1 20); do
+    find_local_registry && { ok "local registry answering on ${LOCAL_REGISTRY_DEST}"; return 0; }
+    sleep 1
+  done
+  return 1
+}
+# --kagent-image-registry auto|off -> "" or "local". Returns 0 when auto picked "local".
+resolve_kagent_image_registry() {
+  case "$KAGENT_IMAGE_REGISTRY" in
+    off) KAGENT_IMAGE_REGISTRY=""; return 1;;
+    auto|"") KAGENT_IMAGE_REGISTRY=""
+      [ "$CLUSTER_PROFILE" = local ] && [ "$PREFETCH_IMAGES" = on ] && [ "$REGISTRY_MODE" = local ] \
+        && [ ! -f "$REGISTRY_UNREACHABLE_FILE" ] && $INSTALL_KAGENT || return 1
+      return 0;;
+    *) return 1;;
+  esac
+}
+# Offline nodes, local registry: kagent's runtime images (Harness images in the controller
+# ConfigMap included) are copied into the local registry and kagent is installed with
+# global.imageRegistry pointing at it. A first install needs kagent on ghcr.io once so the
+# ConfigMap names the digests to copy. After each install, copy again: an upgrade brings
+# new digests (mirrored references are traced back to ghcr.io).
+install_kagent_from_local_registry() {
+  if $DRY_RUN; then
+    echo "  [dry-run] mirror-images, then kagent install with global.imageRegistry=<registry ip>:5000"
+    KAGENT_IMAGE_REGISTRY=local; install_kagent; return 0
+  fi
+  local installed=false
+  if ! kubectl -n "$KAGENT_NS" get configmap kagent-controller >/dev/null 2>&1; then
+    log "First kagent install: from ghcr.io once, to learn which runtime images to copy"
+    install_kagent; installed=true
+  fi
+  if ensure_local_registry && mirror_images; then
+    KAGENT_IMAGE_REGISTRY=local; install_kagent
+    mirror_images || warn "some images could not be copied after the install (see above)"
+    kubectl -n "$KAGENT_NS" rollout restart deploy/kagent-controller >/dev/null 2>&1 || true
+    ok "kagent's runtime images come from the local registry (check: kubectl -n ${KAGENT_NS} get cm kagent-controller -o yaml | grep harness)"
+  else
+    warn "could not copy kagent's runtime images into the local registry; they stay on ghcr.io (Mac relay). Retry: agentpocctl mirror-images && agentpocctl install"
+    $installed || install_kagent
+  fi
+}
 mirror_images() {
   local imgs="$*" dest="127.0.0.1:${REGISTRY_PORT}"
   # --list: print what would be copied, e.g. to copy it yourself (crane/skopeo copy --all)
@@ -2261,10 +2329,11 @@ mirror_images() {
   if [ "$imgs" = "--list" ]; then atelet_images; return 0; fi
   [ -n "$imgs" ] || imgs=$(atelet_images)
   [ -n "$imgs" ] || { warn "no images to mirror (no Agents/ActorTemplates/SandboxConfigs found)"; return 0; }
-  log "Copying images atelet pulls into the local registry (${dest}, digests unchanged)"
+  log "Copying images atelet pulls into the local registry (digests unchanged)"
   if $DRY_RUN; then echo "  [dry-run] image_mirror.py --dest ${dest} $(echo $imgs)"; return 0; fi
   have python3 || die "mirror-images needs python3"
-  curl -fsS -m 5 "http://${dest}/v2/" >/dev/null 2>&1 || die "the local registry isn't answering on ${dest} (./agentpocctl install starts it)"
+  ensure_local_registry || die "the local registry isn't answering on ${dest} or its container IP. Check: container ls -a | grep ${REGISTRY_NAME}; container logs ${REGISTRY_NAME}"
+  dest="$LOCAL_REGISTRY_DEST"
   # shellcheck disable=SC2086
   if python3 "$SCRIPT_DIR/components/image-mirror/image_mirror.py" --dest "$dest" $imgs > "$STATE_DIR/mirror-images.out"; then
     while read -r src _ dst; do ok "${src} -> ${dst}"; done < "$STATE_DIR/mirror-images.out"
@@ -3762,7 +3831,12 @@ main() {
   if [ "$CLUSTER_PROFILE" = local ] && { [ "$LLM_EGRESS" = on ] || { [ "$LLM_EGRESS" = auto ] && [ "$PREFETCH_IMAGES" = on ]; }; }; then
     if [ -n "$(llm_egress_hosts)" ]; then llm_egress_start; fi
   fi
-  if $INSTALL_KAGENT; then gvisor_watch_start; install_kagent; fi
+  local kreg_auto=false
+  resolve_kagent_image_registry && kreg_auto=true
+  if $INSTALL_KAGENT; then
+    gvisor_watch_start
+    if $kreg_auto; then install_kagent_from_local_registry; else install_kagent; fi
+  fi
   if $INSTALL_KAGENT || have_kagent_api; then configure_kagent_model; fi
   gvisor_watch_stop
   if $INSTALL_KAGENT && gvisor_stage_wanted && gvisor_default_is_remote; then
