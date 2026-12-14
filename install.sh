@@ -14,7 +14,7 @@ set -Eeuo pipefail
 # ----------------------------- pinned versions -------------------------------
 # Override any of these through the environment, e.g. KAGENT_VERSION=1.0.2 ./install.sh
 # Checked against upstream docs on 2026-12-05.
-INSTALLER_REV="2026-12-14.6"   # bumped on every change; printed at start and by 'agentpocctl version'
+INSTALLER_REV="2026-12-14.7"   # bumped on every change; printed at start and by 'agentpocctl version'
 : "${KAGENT_VERSION:=1.0.1}"                 # kagent CLI + charts (kagent.dev/docs/kagent/latest/setup/installation)
 : "${NODE_IMAGE:=docker.io/kindest/node:v1.37.0}" # `container cluster` defaults to v1.35.x; kagent 1.0 / Substrate 1.0 need 1.37+
 : "${MIN_CONTAINER_VERSION:=1.7.1}"          # apple/container with the `container cluster` command (renamed from `k8s`)
@@ -327,7 +327,8 @@ EVERYTHING
   --gvisor-stage auto|on|off
                            copy the gVisor release atelet needs into the cluster's object store
                            and point SandboxConfig gvisor-default at it (kagent's air-gap steps).
-                           off (default): offline nodes fetch gVisor through the Mac relay instead,
+                           on for the local-container profile; elsewhere off (default): offline
+                           nodes fetch gVisor through the Mac relay instead,
                            so nothing in the chart is patched. auto: when --prefetch-images is on
   --prefetch-images auto|on|off
                            for nodes without internet (e.g. a locked-down laptop): pull every
@@ -4023,7 +4024,7 @@ main() {
   fi
   if $INSTALL_KAGENT || have_kagent_api; then configure_kagent_model; fi
   gvisor_watch_stop
-  if $INSTALL_KAGENT && gvisor_stage_wanted && gvisor_default_is_remote; then
+  if $INSTALL_KAGENT && gvisor_stage_wanted && { $DRY_RUN || gvisor_default_is_remote; }; then
     stage_gvisor_assets
   fi
   if $AGENTGATEWAY; then add_extra_providers; fi
