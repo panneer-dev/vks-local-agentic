@@ -14,7 +14,7 @@ set -Eeuo pipefail
 # ----------------------------- pinned versions -------------------------------
 # Override any of these through the environment, e.g. KAGENT_VERSION=1.0.2 ./install.sh
 # Checked against upstream docs on 2026-12-05.
-INSTALLER_REV="2026-12-14.1"   # bumped on every change; printed at start and by 'agentpocctl version'
+INSTALLER_REV="2026-12-14.2"   # bumped on every change; printed at start and by 'agentpocctl version'
 : "${KAGENT_VERSION:=1.0.1}"                 # kagent CLI + charts (kagent.dev/docs/kagent/latest/setup/installation)
 : "${NODE_IMAGE:=docker.io/kindest/node:v1.37.0}" # `container cluster` defaults to v1.35.x; kagent 1.0 / Substrate 1.0 need 1.37+
 : "${MIN_CONTAINER_VERSION:=1.7.1}"          # apple/container with the `container cluster` command (renamed from `k8s`)
@@ -2183,10 +2183,17 @@ llm_egress_start() {
     set --; for a in $hosts; do set -- "$@" --allow "$a"; done
     nohup python3 "$SCRIPT_DIR/components/llm-egress/llm_egress.py" --listen "${ip}:443" "$@" >> "$STATE_DIR/llm-egress.log" 2>&1 &
     echo $! > "$EGRESS_PID_FILE"
-    sleep 1
-    llm_egress_running || die "the model API relay didn't start on ${ip}:443 (see $STATE_DIR/llm-egress.log)"
+    sleep 2
+    if ! llm_egress_running; then
+      # Never let the relay stop the install: kagent and Substrate still go in, only
+      # traffic from the nodes to these hosts stays blocked until the relay runs.
+      warn "the relay through the Mac didn't start on ${ip}:443: $(tail -n 1 "$STATE_DIR/llm-egress.log" 2>/dev/null)"
+      warn "continuing without it; fix that and run: agentpocctl llm-egress start (full log: $STATE_DIR/llm-egress.log)"
+      rm -f "$EGRESS_PID_FILE"
+      return 0
+    fi
   fi
-  coredns_llm_hosts "$ip" "$hosts"
+  coredns_llm_hosts "$ip" "$hosts" || warn "could not add the hosts block to CoreDNS"
   node_hosts_entries "$ip" "$hosts"
   ok "${hosts} -> relay on the Mac ${ip}:443 (pid $(cat "$EGRESS_PID_FILE"), log $STATE_DIR/llm-egress.log); CoreDNS reloads within ~30s"
 }

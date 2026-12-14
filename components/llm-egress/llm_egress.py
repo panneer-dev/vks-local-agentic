@@ -11,6 +11,7 @@ Standard library only. Usage:
   llm_egress.py --listen 192.168.64.1:443 --allow api.anthropic.com --allow api.openai.com
 """
 import argparse
+import ipaddress
 import socket
 import struct
 import sys
@@ -84,7 +85,11 @@ def pipe(src, dst):
                 pass
 
 
-def handle(conn, peer, allow):
+def handle(conn, peer, allow, nets):
+    if nets and not any(ipaddress.ip_address(peer[0]) in n for n in nets):
+        log(f"{peer[0]}: refused (not from the cluster network)")
+        conn.close()
+        return
     try:
         conn.settimeout(15)
         hello, sni = read_client_hello(conn)
@@ -117,12 +122,21 @@ def main():
     allow = {h.lower() for h in a.allow}
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    srv.bind((host, int(port)))
+    nets = []
+    try:
+        srv.bind((host, int(port)))
+    except PermissionError:
+        # macOS lets a normal user bind ports below 1024 only on the wildcard address.
+        # Listen there, but answer only the cluster network (host's /24) and loopback.
+        srv.bind(("0.0.0.0", int(port)))
+        nets = [ipaddress.ip_network(f"{host}/24", strict=False), ipaddress.ip_network("127.0.0.0/8")]
+        log(f"no permission to bind {host}:{port}; listening on 0.0.0.0:{port}, "
+            f"accepting only {', '.join(map(str, nets))}")
     srv.listen(128)
     log(f"listening on {a.listen}; allowed: {', '.join(sorted(allow)) or '(none)'}")
     while True:
         c, peer = srv.accept()
-        threading.Thread(target=handle, args=(c, peer, allow), daemon=True).start()
+        threading.Thread(target=handle, args=(c, peer, allow, nets), daemon=True).start()
 
 
 if __name__ == "__main__":
