@@ -14,7 +14,7 @@ set -Eeuo pipefail
 # ----------------------------- pinned versions -------------------------------
 # Override any of these through the environment, e.g. KAGENT_VERSION=1.0.2 ./install.sh
 # Checked against upstream docs on 2026-12-05.
-INSTALLER_REV="2026-12-14.4"   # bumped on every change; printed at start and by 'agentpocctl version'
+INSTALLER_REV="2026-12-14.5"   # bumped on every change; printed at start and by 'agentpocctl version'
 : "${KAGENT_VERSION:=1.0.1}"                 # kagent CLI + charts (kagent.dev/docs/kagent/latest/setup/installation)
 : "${NODE_IMAGE:=docker.io/kindest/node:v1.37.0}" # `container cluster` defaults to v1.35.x; kagent 1.0 / Substrate 1.0 need 1.37+
 : "${MIN_CONTAINER_VERSION:=1.7.1}"          # apple/container with the `container cluster` command (renamed from `k8s`)
@@ -793,8 +793,16 @@ image_archs() {
 }
 
 check_image_arch() {
-  local img="$1" archs
-  archs=$(image_archs "$img")
+  local img="$1" archs src
+  # Images in the local mirror are byte-for-byte copies of ghcr.io/kagent-dev/... (same
+  # manifests): read the source, since the Mac may not reach the mirror (VPN).
+  case "$img" in
+    "localhost:${REGISTRY_PORT}/"*|"127.0.0.1:${REGISTRY_PORT}/"*|[0-9]*.[0-9]*.[0-9]*.[0-9]*:5000/*)
+      src=$(printf '%s\n' "$img" | mirror_source_ref)
+      if [ -n "$src" ]; then archs=$(image_archs "$src")
+      else ok "${img}: in the local registry (copied with its digests; not checked)"; return 0; fi;;
+    *) archs=$(image_archs "$img");;
+  esac
   case " $archs " in
     *" ? "*|"  ") warn "${img}: could not inspect the manifest (private, not pushed yet, or no crane/skopeo)";;
     *" ${TARGET_ARCH} "*) ok "${img}: ${TARGET_ARCH}${archs:+ (has: ${archs% })}";;
