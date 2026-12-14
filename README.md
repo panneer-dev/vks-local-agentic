@@ -178,8 +178,9 @@ done
 ./agentpocctl install --kagent-image-registry harbor.example.com/mirror
 ```
 
-With `--prefetch-images on` and the local registry, `install` does the first two steps on
-its own.
+By default (`--kagent-image-registry` unset) offline nodes instead reach ghcr.io through
+the Mac's SNI relay (CoreDNS + node `/etc/hosts`), which needs the Mac to reach ghcr.io and
+bind :443. Use the registry override when that relay isn't an option.
 
 Monitoring knobs: `--monitoring-ns`, `--prometheus install|URL` (your own Prometheus; Grafana
 points at it), `--no-grafana`, `--prometheus-retention 7d`, `--prometheus-storage 20Gi`
