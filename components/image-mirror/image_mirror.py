@@ -157,6 +157,7 @@ def main():
     rc = 0
     for img in a.images:
         registry, repo, ref = parse_ref(img)
+        log(f"copying {img}")
         try:
             digest = copy_manifest(Source(registry, repo), Dest(a.dest, repo), ref)
             print(f"{img} -> {a.dest}/{repo}@{digest}", flush=True)
